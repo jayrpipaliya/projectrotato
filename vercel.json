@@ -1,5 +1,9 @@
 {
   "framework": "fastapi",
+  "crons": [
+    { "path": "/api/cron/market-refresh", "schedule": "20 22 * * 1-5" },
+    { "path": "/api/cron/opportunities-refresh", "schedule": "40 22 * * 1-5" }
+  ],
   "rewrites": [
     { "source": "/", "destination": "/index.html" }
   ],

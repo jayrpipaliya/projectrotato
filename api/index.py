@@ -1,17 +1,21 @@
 import os
+import base64
+import hmac
+import secrets
+import zlib
 import sys
 import time
 import json
 import math
 import re
-import shutil
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 from typing import Optional
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 # Ensure root directory is in sys.path
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -19,30 +23,16 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import data_manager
-import durable_storage
 
-# Runtime isolation and durable cloud storage setup
-runtime = Path('/tmp/double-edge-preview') if os.environ.get('VERCEL') else Path(ROOT_DIR) / '.runtime'
-runtime.mkdir(parents=True, exist_ok=True)
-raw_writable = Path('/tmp/raw_csv') if os.environ.get('VERCEL') else Path(ROOT_DIR) / 'raw_csv'
-raw_writable.mkdir(parents=True, exist_ok=True)
-
-for filename in ('gamma_history.json', 'opportunities.json', 'spy_rsp.csv', 'qqq_rsp.csv', 'iwm_qqq.csv'):
-    source, target = Path(ROOT_DIR) / 'processed_data' / filename, runtime / filename
-    if source.is_file() and (not target.exists() or source.stat().st_mtime > target.stat().st_mtime):
-        shutil.copyfile(source, target)
-data_manager.PROCESSED_DIR = str(runtime)
-
-try:
-    restored = durable_storage.sync_cloud_to_local(runtime, raw_writable)
-    if restored > 0:
-        print(f"[Storage] Restored {restored} persistent files from Vercel Blob.")
-except Exception as e:
-    print(f"[Storage] Cold-start cloud sync note: {e}")
+# app.py initializes the hosted runtime. Keep the direct API entry point usable locally.
+runtime = Path("/tmp/double-edge-preview") if os.environ.get("VERCEL") else Path(ROOT_DIR) / ".runtime"
+if Path(data_manager.PROCESSED_DIR) != runtime:
+    runtime.mkdir(parents=True, exist_ok=True)
+    data_manager.PROCESSED_DIR = str(runtime)
 
 from data_manager import (
     load_ticker_data, get_available_tickers,
-    MAG_7, INDEXES, SECTORS, MACRO_ASSETS, generate_synthetic_ratios,
+    MAG_7, INDEXES, SECTORS, MACRO_ASSETS,
     PROCESSED_DIR
 )
 from indicators import compute_all_metrics
@@ -64,18 +54,23 @@ _CACHE = {}
 
 def get_cached_analysis():
     now = time.time()
-    if "market_data" in _CACHE and now - _CACHE.get("market_data_time", 0) < 300:
+    version = data_manager.current_publication().get("snapshot_id")
+    if ("market_data" in _CACHE and _CACHE.get("market_version") == version
+            and now - _CACHE.get("market_data_time", 0) < 300):
         return _CACHE["market_data"]
-    generate_synthetic_ratios()
     data = analyze_market_narrative()
     _CACHE["market_data"] = data
     _CACHE["market_data_time"] = now
+    _CACHE["market_version"] = version
     return data
 
 def get_cached_confluence(scope: str = "core"):
     now = time.time()
+    scope = scope if scope in {"mag7", "indexes", "sectors", "macro"} else "core"
     cache_key = f"conf_{scope}"
-    if cache_key in _CACHE and now - _CACHE.get(f"{cache_key}_time", 0) < 300:
+    version = data_manager.current_publication().get("snapshot_id")
+    if (cache_key in _CACHE and _CACHE.get(f"{cache_key}_version") == version
+            and now - _CACHE.get(f"{cache_key}_time", 0) < 300):
         return _CACHE[cache_key]
     if scope == "mag7":
         universe = MAG_7
@@ -90,6 +85,7 @@ def get_cached_confluence(scope: str = "core"):
     items = compute_all_confluences(universe)
     _CACHE[cache_key] = items
     _CACHE[f"{cache_key}_time"] = now
+    _CACHE[f"{cache_key}_version"] = version
     return items
 
 @app.get("/api/market-data")
@@ -113,128 +109,35 @@ def api_market_data():
     last_date = "Today"
     if not spy_df.empty and "Date" in spy_df.columns:
         last_date = str(spy_df["Date"].iloc[-1]).split()[0]
-    
+
+    benchmarks = {"SPY": spy_metrics, "QQQ": qqq_metrics, "IWM": iwm_metrics}
+    manifest = data_manager.current_publication()
+    expected_session = data_manager.last_completed_session().date().isoformat()
+    freshness = {}
+    for group in (benchmarks, market_data.get("macro_assets", {}), market_data.get("mag7", {}), market_data.get("sectors", {})):
+        for ticker, metrics in group.items():
+            as_of = metrics.get("date")
+            origin = manifest.get("assets", {}).get(ticker, {})
+            source = origin.get("source", "legacy_csv")
+            status = "unavailable" if not as_of else ("stale" if as_of < expected_session else ("current" if source == "yfinance" else "saved"))
+            freshness[ticker] = {**origin, "source": source, "as_of": as_of, "status": status,
+                                 "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")}
+    for ratio in ("SPY_RSP", "QQQ_RSP", "IWM_QQQ"):
+        history = load_ticker_data(ratio)
+        as_of = None if history.empty else history["Date"].iloc[-1].date().isoformat()
+        freshness[ratio] = {"source": "calculated_ratio", "as_of": as_of,
+                            "status": "unavailable" if not as_of else ("stale" if as_of < expected_session else "current"),
+                            "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")}
+
     return clean_json({
         "market_data": market_data,
-        "benchmarks": {
-            "SPY": spy_metrics,
-            "QQQ": qqq_metrics,
-            "IWM": iwm_metrics
-        },
+        "benchmarks": benchmarks,
+        "freshness": freshness,
         "sparklines": sparklines,
         "last_market_session": last_date,
         "available_tickers": get_available_tickers()
     })
 
-
-@app.post("/api/sync-data")
-def api_sync_data(payload: dict = None):
-    try:
-        t0 = time.time()
-        scope = (payload or {}).get("scope", "core")
-        from data_manager import sync_tickers_batch, get_available_tickers
-        target_tickers = MAG_7 + INDEXES + SECTORS + MACRO_ASSETS if scope == "core" else get_available_tickers()
-        results = sync_tickers_batch(tickers=target_tickers, force=True)
-        
-        errors = [r["error"] for r in results if "error" in r]
-        updated_count = sum(1 for r in results if r.get("status") in ["updated", "created"])
-        sample_tickers = [r["ticker"] for r in results if "ticker" in r][:8]
-        
-        last_date = "N/A"
-        for r in results:
-            if r.get("last_date"):
-                last_date = str(r["last_date"])
-                break
-        if last_date == "N/A":
-            last_date = datetime.now().strftime("%Y-%m-%d")
-
-        duration = round(time.time() - t0, 2)
-        _CACHE.clear()
-
-        if not sample_tickers and errors:
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "status": "error",
-                    "message": f"Data provider error: {errors[0]}",
-                    "details": errors
-                }
-            )
-
-        return {
-            "status": "success",
-            "updated_count": updated_count,
-            "total": len(results) if results else len(target_tickers),
-            "last_date": last_date,
-            "sample_tickers": sample_tickers,
-            "duration": duration,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p"),
-            "warnings": errors if errors else []
-        }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "message": f"Sync failed: {str(e)}"
-            }
-        )
-
-@app.post("/api/sync-csv")
-def api_sync_csv():
-    """
-    Reloads all tickers from local raw_csv files on disk, invalidating the in-memory cache,
-    re-generating synthetic ratios, flushing analysis cache, and returning latest dates & counts.
-    """
-    try:
-        t0 = time.time()
-        from data_manager import (
-            _IN_MEMORY_TICKER_DATA, get_available_tickers,
-            load_ticker_data, generate_synthetic_ratios
-        )
-        # Flush in-memory cache so fresh reads occur from local disk raw_csv
-        _IN_MEMORY_TICKER_DATA.clear()
-
-        tickers = get_available_tickers()
-        last_date = "N/A"
-        loaded = []
-        for t in tickers:
-            df = load_ticker_data(t)
-            if not df.empty and "Date" in df.columns:
-                loaded.append(t)
-                d_str = str(df["Date"].iloc[-1]).split()[0]
-                if last_date == "N/A" or d_str > last_date:
-                    last_date = d_str
-
-        # Recalculate synthetic ratios from local CSVs
-        generate_synthetic_ratios()
-
-        # Clear computation cache
-        _CACHE.clear()
-        duration = round(time.time() - t0, 3)
-
-        return {
-            "status": "success",
-            "source": "Local raw_csv files",
-            "loaded_count": len(loaded),
-            "total_available": len(tickers),
-            "last_date": last_date,
-            "sample_tickers": loaded[:8],
-            "duration": duration,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p")
-        }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "message": f"CSV Sync failed: {str(e)}"
-            }
-        )
 
 @app.get("/api/confluence")
 def api_confluence(scope: str = Query("core")):
@@ -285,7 +188,7 @@ def api_ticker(ticker: str, horizon: str = Query("All Historical Data")):
     try:
         from options_engine import get_straddle_expected_moves
         spot_price = float(df["Close"].iloc[-1])
-        straddle_data = get_straddle_expected_moves(t_up, spot_price)
+        straddle_data = get_straddle_expected_moves(t_up)
         if straddle_data and straddle_data.get('front_straddle'):
             spot_price = float(straddle_data.get('spot_price') or spot_price)
             f_strad = straddle_data['front_straddle']
@@ -350,9 +253,7 @@ def api_gamma(ticker: str, force: bool = Query(False)):
         t_up = ticker.upper()
         data = compute_gamma_exposure_profile(t_up, max_expirations=5, force_refresh=force)
         hist = load_gamma_history(t_up)
-        if isinstance(data, dict):
-            data["history"] = hist or []
-        return clean_json(data)
+        return clean_json({**data, "history": hist or []})
     except Exception as e:
         return {"error": str(e)}
 
@@ -389,11 +290,68 @@ def api_gamma_oi_history(ticker: str, days: int = Query(5)):
     except Exception as e:
         return {"error": str(e)}
 
+_FORWARD_FIELDS = ("Expiration", "DTE", "ATM_IV", "Call_Bid", "Call_Ask", "Call_Bid_IV", "Call_Ask_IV", "Call_Theta")
+_FORWARD_LOCAL_SIGNING_KEY = secrets.token_bytes(32)
+
+
+def _forward_key():
+    configured = os.environ.get("OPTIONS_SNAPSHOT_SECRET") or os.environ.get("CRON_SECRET")
+    return configured.encode() if configured else _FORWARD_LOCAL_SIGNING_KEY
+
+
+def _sign_forward_snapshot(ticker, chains, issued_at):
+    rows = [[chain.get(field) for field in _FORWARD_FIELDS] for chain in chains]
+    content = base64.urlsafe_b64encode(zlib.compress(json.dumps([ticker, issued_at, rows], allow_nan=False).encode()))
+    signature = hmac.digest(_forward_key(), b"forward-v1:" + content, "sha256").hex()
+    return content.decode() + "." + signature
+
+
+def _forward_pair(front, back):
+    from options_engine import compute_forward_iv
+
+    dte1, dte2 = int(front["DTE"]), int(back["DTE"])
+    mid, mid_status = compute_forward_iv(dte1, dte2, front.get("ATM_IV"), back.get("ATM_IV"))
+    front_bid, front_ask = front.get("Call_Bid"), front.get("Call_Ask")
+    back_bid, back_ask = back.get("Call_Bid"), back.get("Call_Ask")
+    quote, debit, quote_status = None, None, "missing_quotes"
+    if (all(v is not None and math.isfinite(v) and v > 0 for v in (front_bid, front_ask, back_bid, back_ask))
+            and front_bid <= front_ask and back_bid <= back_ask):
+        quote, quote_status = compute_forward_iv(dte1, dte2, front.get("Call_Bid_IV"), back.get("Call_Ask_IV"))
+        debit = round(back_ask - front_bid, 2)
+    th1, th2 = front.get("Call_Theta"), back.get("Call_Theta")
+    theta = round(abs(th1) - abs(th2), 2) if all(v is not None and math.isfinite(v) for v in (th1, th2)) else None
+    return {"mid_iv": mid, "quote_iv": quote, "mid_status": mid_status, "quote_status": quote_status,
+            "net_debit": debit, "net_theta": theta}
+
+
+class ForwardPairRequest(BaseModel):
+    snapshot: str = Field(max_length=65536)
+    front: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    back: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.post("/api/options/{ticker}/forward")
+def api_options_forward(ticker: str, payload: ForwardPairRequest):
+    content, _, signature = payload.snapshot.partition(".")
+    encoded = content.encode()
+    expected = hmac.digest(_forward_key(), b"forward-v1:" + encoded, "sha256").hex()
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return JSONResponse({"error": "Options snapshot unavailable. Refresh the options quotes."}, status_code=409)
+    symbol, issued_at, rows = json.loads(zlib.decompress(base64.urlsafe_b64decode(encoded)))
+    if symbol != ticker.upper() or time.time() - issued_at > 300:
+        return JSONResponse({"error": "Options snapshot expired. Refresh the options quotes."}, status_code=409)
+    chains = {row[0]: dict(zip(_FORWARD_FIELDS, row)) for row in rows}
+    front, back = chains.get(payload.front), chains.get(payload.back)
+    if front is None or back is None or front["DTE"] >= back["DTE"]:
+        return JSONResponse({"error": "Select two distinct expirations from the same snapshot."}, status_code=422)
+    return _forward_pair(front, back)
+
+
 @app.get("/api/options/{ticker}")
 def api_options(ticker: str, direction: str = Query(None), side: str = Query(None), expiration: str = Query(None)):
     try:
         t_up = ticker.upper()
-        from options_engine import compute_realized_volatilities, fetch_term_structure, compute_iv_rank_and_percentile, analyze_smile_and_skew
+        from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, fetch_term_structure
         df_hist = load_ticker_data(t_up)
         hvs = compute_realized_volatilities(df_hist, ticker_symbol=t_up)
         clean_hv = float(hvs.get('HV_30_clean', hvs.get('HV_30', 20.0)))
@@ -403,7 +361,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             return {"error": f"Live options data not available for {t_up}"}
             
         front_atm_iv = float(term_df['ATM_IV'].iloc[0])
-        iv_stats = compute_iv_rank_and_percentile(t_up, current_iv_pct=front_atm_iv)
+        iv_stats = compare_iv_to_realized_volatility(t_up, current_iv_pct=front_atm_iv)
         
         # Enrich term_df with Term Slopes vs Front and vs Prev
         valid_exps = [str(e) for e in term_df['Expiration'].tolist()]
@@ -428,7 +386,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 else:
                     struct_label = "Flat"
             
-            r_dict = row.to_dict()
+            r_dict = row.astype(object).where(row.notna(), None).to_dict()
             r_dict['Expiration'] = str(row['Expiration'])
             r_dict['Slope_Front'] = slope_front
             r_dict['Slope_Prev'] = slope_prev
@@ -550,60 +508,34 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             for row in enriched_chains
         ]
 
-        # Relative Value & Forward Volatility Opportunity Scanner
+        # Use the same forward IV marks for the manual comparison and the ranking.
         rv_opportunities = []
         n_chains = len(enriched_chains)
-        import numpy as np
         for i in range(n_chains):
-            # Evaluate forward spreads up to 5 maturity cycles ahead
             for j in range(i + 1, min(i + 6, n_chains)):
                 r1 = enriched_chains[i]
                 r2 = enriched_chains[j]
                 dte1 = int(r1.get('DTE', 0))
                 dte2 = int(r2.get('DTE', 0))
-                if dte2 <= dte1 or (dte2 - dte1) < 4:
+                if dte2 - dte1 < 4:
                     continue
-                
-                t1 = dte1 / 365.25
-                t2 = dte2 / 365.25
-                dt = t2 - t1
-                
-                iv1_mid = float(r1.get('ATM_IV', 20.0))
-                iv2_mid = float(r2.get('ATM_IV', 20.0))
-                
-                # Theoretical Mid Forward Vol
-                var1_mid = (iv1_mid / 100.0)**2 * t1
-                var2_mid = (iv2_mid / 100.0)**2 * t2
-                dvar_mid = var2_mid - var1_mid
-                fwd_mid = float(np.sqrt(dvar_mid / dt) * 100.0) if dvar_mid > 0 and dt > 0 else 0.0
-                
-                # Executable Forward Vol (Sell Front at Bid, Buy Back at Ask)
-                iv1_bid = float(r1.get('Call_Bid_IV', iv1_mid))
-                iv2_ask = float(r2.get('Call_Ask_IV', iv2_mid))
-                
-                var1_bid = (iv1_bid / 100.0)**2 * t1
-                var2_ask = (iv2_ask / 100.0)**2 * t2
-                dvar_exec = var2_ask - var1_bid
-                fwd_exec = float(np.sqrt(dvar_exec / dt) * 100.0) if dvar_exec > 0 and dt > 0 else fwd_mid
-                
+                pair = _forward_pair(r1, r2)
+                fwd_mid, fwd_exec = pair["mid_iv"], pair["quote_iv"]
+                if fwd_mid is None or fwd_exec is None:
+                    continue
+                iv1_mid, iv2_mid = r1["ATM_IV"], r2["ATM_IV"]
+                c1_b, c1_a = r1["Call_Bid"], r1["Call_Ask"]
+                c2_b, c2_a = r2["Call_Bid"], r2["Call_Ask"]
+                debit, net_theta = pair["net_debit"], pair["net_theta"]
+
                 drag = round(fwd_exec - fwd_mid, 1)
                 spread_clean = round(fwd_exec - clean_hv, 1)
                 spread_1y = round(fwd_exec - hv_1y, 1)
                 ratio_clean = round(fwd_exec / max(clean_hv, 0.1), 2)
                 ratio_1y = round(fwd_exec / max(hv_1y, 0.1), 2)
                 
-                c1_b = float(r1.get('Call_Bid', 0))
-                c1_a = float(r1.get('Call_Ask', 0))
-                c2_b = float(r2.get('Call_Bid', 0))
-                c2_a = float(r2.get('Call_Ask', 0))
-                
-                net_debit_exec = round(c2_a - c1_b, 2)
                 net_debit_mid = round(((c2_b + c2_a)/2.0) - ((c1_b + c1_a)/2.0), 2)
-                slippage_cost = round(net_debit_exec - net_debit_mid, 2)
-                
-                th1 = abs(float(r1.get('Call_Theta', 0)))
-                th2 = abs(float(r2.get('Call_Theta', 0)))
-                net_theta = round(th1 - th2, 2)
+                slippage_cost = round(debit - net_debit_mid, 2)
                 
                 # Check Short Leg elevation: Front leg must be relatively expensive or higher than back leg
                 front_is_elevated = (iv1_mid >= clean_hv - 0.5) or (iv1_mid - iv2_mid >= 1.5)
@@ -616,13 +548,14 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 # 3. Trader earns positive theta carry (front decays faster than back)
                 # 4. Front leg is near-term (<= 21 DTE) so decay actually accrues
                 # 5. Net debit > 0
-                is_prime = bool(front_is_elevated and (spread_clean <= -2.0 or spread_1y <= -2.0) and net_theta > 0 and net_debit_exec > 0 and front_is_near)
+                is_prime = bool(front_is_elevated and (spread_clean <= -2.0 or spread_1y <= -2.0) and net_theta is not None and net_theta > 0 and debit > 0 and front_is_near)
                 
                 # Institutional Trade Quality Score:
                 # Rewards high spread sold vs bought, high discount vs clean HV, and near-term decay focus
                 quality_score = vol_edge + max(0.0, clean_hv - fwd_exec) + (10.0 if dte1 <= 10 else (5.0 if dte1 <= 21 else 0.0))
                 
                 rv_opportunities.append({
+                    'marks': pair,
                     'front_exp': str(r1['Expiration']),
                     'back_exp': str(r2['Expiration']),
                     'dte1': dte1,
@@ -638,7 +571,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                     'spread_1y': spread_1y,
                     'ratio_clean': ratio_clean,
                     'ratio_1y': ratio_1y,
-                    'net_debit_exec': net_debit_exec,
+                    'net_debit_exec': debit,
                     'net_debit_mid': net_debit_mid,
                     'slippage_cost': slippage_cost,
                     'net_theta': net_theta,
@@ -653,8 +586,12 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         # Sort so prime opportunities with highest trade quality score come first
         rv_opportunities = sorted(rv_opportunities, key=lambda x: (not x['is_prime'], -x['score']))
 
+        issued_at = int(time.time())
+        forward_snapshot = _sign_forward_snapshot(t_up, enriched_chains, issued_at)
         return clean_json({
             "ticker": t_up,
+            "freshness": {"source": "yfinance_options_chain", "status": "estimated",
+                          "fetched_at": datetime.fromtimestamp(issued_at, timezone.utc).isoformat()},
             "spot_price": round(spot_price, 2),
             "next_earnings": next_earnings.strftime("%b %d, %Y") if next_earnings else None,
             "clean_hv": round(clean_hv, 2),
@@ -666,7 +603,8 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             "expirations": expirations_list,
             "selected_expiration": chosen_exp,
             "smile": smile_payload,
-            "rv_opportunities": rv_opportunities
+            "forward_snapshot": forward_snapshot,
+            "rv_opportunities": rv_opportunities[:20]
         })
     except Exception as e:
         return {"error": str(e)}
@@ -678,13 +616,9 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
         from options_engine import analyze_smile_and_skew
         spot_price = spot
         if spot_price is None or spot_price <= 0:
-            df_hist = load_ticker_data(t_up)
-            if not df_hist.empty:
-                spot_price = float(df_hist['Close'].iloc[-1])
-            else:
-                import yfinance as yf
-                t = yf.Ticker(t_up)
-                spot_price = float(t.fast_info.last_price or t.fast_info.previous_close)
+            import yfinance as yf
+            t = yf.Ticker(t_up)
+            spot_price = float(t.fast_info.last_price or t.fast_info.previous_close)
                 
         smile = analyze_smile_and_skew(t_up, expiration, spot_price)
         if not smile:
@@ -738,10 +672,15 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
 @app.get("/api/opportunities")
 def api_opportunities(refresh: bool = False):
     try:
-        from opportunities_engine import get_opportunities_data, scan_volatility_opportunities
-        if refresh:
-            return scan_volatility_opportunities()
-        return get_opportunities_data()
+        from opportunities_engine import _read_cached_opportunities
+        payload = _read_cached_opportunities()
+        if not payload:
+            return JSONResponse({"error": "No published opportunities scan is available."}, status_code=503)
+        timestamp = payload.get("scan_timestamp")
+        return {**payload, "freshness": {
+            "source": "saved_scan", "as_of": datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
+            "status": "stale" if not timestamp or time.time() - timestamp > 86400 else "saved",
+        }}
     except Exception as e:
         return {"error": str(e)}
 
@@ -758,68 +697,6 @@ def api_preview_history(ticker: str):
         if all(math.isfinite(float(value)) for value in values):
             rows.append([date.strftime("%Y-%m-%d"), *map(float, values)])
     return {"ticker": ticker, "rows": rows}
-
-
-def is_sync_request(request: Request):
-    origin = request.headers.get("origin")
-    expected = f"{request.url.scheme}://{request.headers.get('host', '')}"
-    return origin == expected and request.headers.get("x-preview-sync") == "1"
-
-
-@app.post("/api/preview/sync-csv")
-def api_preview_sync_csv(request: Request):
-    if not is_sync_request(request):
-        return JSONResponse({"message": "Use the dashboard sync button."}, status_code=403)
-    result = api_sync_csv()
-    if isinstance(result, JSONResponse):
-        return result
-    return {"message": f"CSV cache reloaded for {result['loaded_count']} tickers. The hosted build reads its packaged CSVs."}
-
-
-@app.post("/api/preview/sync-yfinance")
-def api_preview_sync_yfinance(request: Request):
-    if not is_sync_request(request):
-        return JSONResponse({"message": "Use the dashboard sync button."}, status_code=403)
-    return run_yfinance_sync()
-
-
-def run_yfinance_sync():
-    result = api_sync_data({"scope": "core"})
-    if isinstance(result, JSONResponse):
-        return result
-
-    try:
-        generate_synthetic_ratios()
-    except Exception as e:
-        print(f"[Sync] Error generating synthetic ratios: {e}")
-
-    _CACHE.clear()
-
-    persisted_count = 0
-    if durable_storage.get_blob_token():
-        try:
-            for ratio in ('spy_rsp.csv', 'qqq_rsp.csv', 'iwm_qqq.csv'):
-                f = runtime / ratio
-                if f.is_file() and durable_storage.persist_file_to_cloud(f, ratio):
-                    persisted_count += 1
-            if raw_writable.is_dir():
-                for p in raw_writable.glob("*_us_d.csv"):
-                    if durable_storage.persist_file_to_cloud(p, p.name):
-                        persisted_count += 1
-            durable_storage.persist_gamma_history(runtime)
-        except Exception as e:
-            print(f"[Storage] Cloud persistence warning: {e}")
-
-    storage_note = (
-        f" Persisted {persisted_count} files to Vercel Blob."
-        if persisted_count > 0
-        else (" Persisted to Vercel Blob." if durable_storage.get_blob_token() else " Saved to runtime cache.")
-    )
-    msg = (
-        f"Synced {result.get('updated_count', 0)} of {result.get('total', 0)} tickers "
-        f"from yfinance (latest: {result.get('last_date', 'today')}).{storage_note}"
-    )
-    return {"message": msg, **result}
 
 
 @app.get("/", response_class=HTMLResponse)

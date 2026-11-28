@@ -1,6 +1,8 @@
 # Vercel Deployment Ignore
 scratch/
 .runtime/
+.cache/
+.venv/
 *.bat
 run_dashboard.bat
 __pycache__/

@@ -3,14 +3,22 @@ import pandas as pd
 
 def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     """Calculates 14-period Wilder's RSI."""
-    delta = series.diff()
+    delta = series.reset_index(drop=True).diff()
     gain = delta.clip(lower=0)
     loss = -1 * delta.clip(upper=0)
-    avg_gain = gain.ewm(com=period - 1, min_periods=period).mean()
-    avg_loss = loss.ewm(com=period - 1, min_periods=period).mean()
-    rs = avg_gain / (avg_loss.replace(0, np.nan))
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.fillna(50)
+    result = pd.Series(np.nan, index=delta.index, dtype=float)
+    # Restart the Wilder seed when a missing close interrupts the return series.
+    for _, segment in delta.dropna().groupby(delta.isna().cumsum()):
+        positions = segment.index
+        if len(positions) < period:
+            continue
+        averages = pd.DataFrame({"gain": gain.loc[positions], "loss": loss.loc[positions]})
+        seeded = averages.iloc[period - 1:].copy()
+        seeded.iloc[0] = averages.iloc[:period].mean()
+        smoothed = seeded.ewm(alpha=1 / period, adjust=False).mean()
+        total = smoothed["gain"] + smoothed["loss"]
+        result.loc[seeded.index] = (100 * smoothed["gain"] / total.where(total > 0)).fillna(50)
+    return result.set_axis(series.index)
 
 def calculate_atr(df: pd.DataFrame, period: int = 20) -> pd.Series:
     """Calculates Average True Range (ATR)."""
@@ -122,7 +130,7 @@ def compute_all_metrics(df: pd.DataFrame, iv: float = None) -> dict:
     curr_ema20 = float(df["EMA20"].iloc[-1])
     curr_ema50 = float(df["EMA50"].iloc[-1]) if pd.notnull(df["EMA50"].iloc[-1]) else curr_close
     curr_ema200 = float(df["EMA200"].iloc[-1]) if pd.notnull(df["EMA200"].iloc[-1]) else curr_close
-    curr_rsi = float(df["RSI"].iloc[-1])
+    curr_rsi = float(df["RSI"].iloc[-1]) if pd.notna(df["RSI"].iloc[-1]) else 50.0
     curr_rvol = float(df["RVOL"].iloc[-1]) if pd.notnull(df["RVOL"].iloc[-1]) else 1.0
     curr_atr_stretch = float(df["ATR_Stretch"].iloc[-1]) if pd.notnull(df["ATR_Stretch"].iloc[-1]) else 0.0
     curr_rv60 = float(df["RV60"].iloc[-1]) if pd.notnull(df["RV60"].iloc[-1]) else curr_rv20

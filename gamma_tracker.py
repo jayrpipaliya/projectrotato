@@ -10,14 +10,26 @@ import os
 import json
 import math
 import time
+import re
+from pathlib import Path
 from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 
 from data_manager import PROCESSED_DIR, load_ticker_data
+from durable_storage import get_blob_token, persist_file_to_cloud, write_atomic
 
 HISTORY_FILE = os.path.join(PROCESSED_DIR, "gamma_history.json")
 _HISTORY_CACHE = {}
+
+
+def gamma_snapshot_source(snapshot: dict) -> str:
+    """Recognize historical rows written by the original OHLCV demo generator."""
+    if snapshot.get("source"):
+        return snapshot["source"]
+    if "timestamp" in snapshot and "current_iv" not in snapshot and "iv_percentile" not in snapshot:
+        return "simulated_ohlcv"
+    return "legacy_unverified"
 
 
 def _safe_float(val, default: float = 0.0) -> float:
@@ -42,47 +54,17 @@ def format_signed_currency(val: float, suffix: str = "M", decimals: int = 1) -> 
     return f"{sign}${abs(v):,.{decimals}f}{suffix}"
 
 def get_market_session_date(override_dt: datetime = None) -> str:
-    """
-    Returns the official US Equity Options Trading Session Date (YYYY-MM-DD)
-    strictly anchored to America/New_York (US Eastern Time).
+    """Use the current exchange session after its open, otherwise the prior session."""
+    import data_manager
 
-    Trading Session Alignment:
-    - US Equity & Options trade 9:30 AM to 4:00 PM EST (indexes to 4:15 PM EST).
-    - If current NY time is before 9:30 AM EST (overnight or pre-market):
-      Options market has not opened yet; chains reflect the PREVIOUS business day's settlement.
-      (e.g., at 2:30 AM EST Wednesday, the data is Tuesday's close).
-      If Monday morning before 9:30 AM EST, rolls back to Friday.
-    - If current NY time is Saturday or Sunday:
-      Rolls back to Friday's settlement session.
-    - If current NY time is >= 9:30 AM EST on a weekday:
-      The session is today's date.
-    - Cloud Server Guard: Immune to UTC clock drift (prevents 9:30 PM EST from becoming tomorrow UTC).
-    """
-    if override_dt:
-        now_ny = override_dt
-    else:
-        try:
-            from zoneinfo import ZoneInfo
-            now_ny = datetime.now(ZoneInfo("America/New_York"))
-        except Exception:
-            now_ny = datetime.utcnow() - timedelta(hours=5)
-
-    weekday = now_ny.weekday()  # 0=Monday, 4=Friday, 5=Saturday, 6=Sunday
-
-    if weekday == 5:  # Saturday -> Friday
-        session_dt = now_ny - timedelta(days=1)
-    elif weekday == 6:  # Sunday -> Friday
-        session_dt = now_ny - timedelta(days=2)
-    elif now_ny.hour < 9 or (now_ny.hour == 9 and now_ny.minute < 30):
-        # Before 9:30 AM EST on a weekday
-        if weekday == 0:  # Monday morning -> Friday
-            session_dt = now_ny - timedelta(days=3)
-        else:
-            session_dt = now_ny - timedelta(days=1)
-    else:
-        session_dt = now_ny
-
-    return session_dt.strftime("%Y-%m-%d")
+    now = pd.Timestamp(override_dt) if override_dt is not None else pd.Timestamp.now(tz="UTC")
+    if now.tzinfo is None:
+        now = now.tz_localize("America/New_York")
+    calendar = data_manager.equity_calendar()
+    session = calendar.date_to_session(now.tz_convert("America/New_York").date(), direction="previous")
+    if now < calendar.session_open(session):
+        session = calendar.previous_session(session)
+    return session.date().isoformat()
 
 
 def _lookup_strike(s_dict: dict, k: float, interpolate: bool = True) -> dict:
@@ -158,20 +140,8 @@ def _lookup_strike(s_dict: dict, k: float, interpolate: bool = True) -> dict:
 
 
 def get_history_filepath() -> str:
-    """Return valid persistent filepath for gamma snapshots."""
-    global HISTORY_FILE
-    try:
-        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
-        # Test writeability
-        test_file = os.path.join(os.path.dirname(HISTORY_FILE), ".write_test")
-        with open(test_file, "w") as f:
-            f.write("1")
-        if os.path.exists(test_file):
-            os.remove(test_file)
-        return HISTORY_FILE
-    except Exception:
-        fallback = "/tmp/gamma_history.json" if os.name != "nt" else os.path.join(os.environ.get("TEMP", "."), "gamma_history.json")
-        return fallback
+    """Return the legacy history file and the parent of the per-session store."""
+    return HISTORY_FILE
 
 
 def load_gamma_history(ticker: str = None) -> dict:
@@ -184,25 +154,24 @@ def load_gamma_history(ticker: str = None) -> dict:
     """
     global _HISTORY_CACHE
     filepath = get_history_filepath()
-    if not os.path.exists(filepath):
-        # Auto-seed initial baseline history if new
-        _seed_default_history_if_needed()
-
+    legacy = {}
     if os.path.exists(filepath):
         try:
             with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                _HISTORY_CACHE = data
+                legacy = json.load(f)
         except Exception as e:
             print(f"[Gamma Tracker] Error reading history: {e}")
-            if not _HISTORY_CACHE:
-                _HISTORY_CACHE = {}
-
     if ticker:
         t_key = ticker.upper().strip()
-        raw_list = _HISTORY_CACHE.get(t_key, [])
+        if not re.fullmatch(r"[A-Z0-9.\-]{1,15}", t_key) or t_key in {".", ".."}:
+            return []
+        raw_list = list(legacy.get(t_key, []))
+        for path in sorted((Path(filepath).parent / "gamma" / t_key).glob("*.json")):
+            try:
+                raw_list.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
         if not raw_list:
-            # On-demand seed if ticker has data available
             _seed_ticker_if_needed(t_key)
             raw_list = _HISTORY_CACHE.get(t_key, [])
 
@@ -223,39 +192,14 @@ def load_gamma_history(ticker: str = None) -> dict:
                 if not cutoff_date or clean_d >= cutoff_date:
                     item_copy = dict(item)
                     item_copy["date"] = clean_d
+                    item_copy["source"] = gamma_snapshot_source(item)
                     deduped[clean_d] = item_copy
         sorted_items = [deduped[d] for d in sorted(deduped.keys())]
         return sorted_items[-7:]
-    return _HISTORY_CACHE
-
-
-def save_gamma_history(history: dict) -> bool:
-    """Persist gamma history dictionary to disk with 7-day retention policy."""
-    global _HISTORY_CACHE
-    filepath = get_history_filepath()
-    try:
-        max_valid_date = get_market_session_date()
-        try:
-            curr_dt = datetime.strptime(max_valid_date, "%Y-%m-%d")
-            cutoff_date = (curr_dt - timedelta(days=7)).strftime("%Y-%m-%d")
-        except Exception:
-            cutoff_date = ""
-
-        pruned = {}
-        for sym, rows in history.items():
-            if isinstance(rows, list):
-                valid_rows = [r for r in rows if isinstance(r, dict) and (not cutoff_date or r.get("date", "") >= cutoff_date)]
-                pruned[sym] = sorted(valid_rows, key=lambda x: x.get("date", ""))[-7:]
-            else:
-                pruned[sym] = rows
-
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(pruned, f, indent=2, default=str)
-        _HISTORY_CACHE = pruned
-        return True
-    except Exception as e:
-        print(f"[Gamma Tracker] Error saving history: {e}")
-        return False
+    return {
+        symbol: load_gamma_history(symbol)
+        for symbol in set(legacy) | {path.name for path in (Path(filepath).parent / "gamma").glob("*/") if path.is_dir()}
+    }
 
 
 def record_gamma_snapshot(ticker: str, profile: dict) -> bool:
@@ -267,8 +211,8 @@ def record_gamma_snapshot(ticker: str, profile: dict) -> bool:
         return False
 
     t_up = ticker.upper().strip()
-    history = load_gamma_history()
-    t_hist = history.get(t_up, [])
+    if not re.fullmatch(r"[A-Z0-9.\-]{1,15}", t_up) or t_up in {".", ".."}:
+        return False
 
     # Session date string YYYY-MM-DD anchored to US Eastern market calendar
     today_str = get_market_session_date()
@@ -289,12 +233,20 @@ def record_gamma_snapshot(ticker: str, profile: dict) -> bool:
                 "call_gex": round(s.get("call_gex", 0), 1),
                 "put_gex": round(s.get("put_gex", 0), 1),
                 "call_oi": c_oi,
-                "put_oi": p_oi
+                "put_oi": p_oi,
+                "call_volume_proxy": s.get("call_volume_proxy"),
+                "put_volume_proxy": s.get("put_volume_proxy"),
             }
 
     entry = {
         "date": today_str,
         "timestamp": int(time.time()),
+        "source": profile.get("source") or "legacy_unverified",
+        "sign_convention": profile.get("sign_convention"),
+        "volume_fallback_contracts": profile.get("volume_fallback_contracts"),
+        "estimated_iv_series": profile.get("estimated_iv_series"),
+        "expirations_scanned": profile.get("expirations_scanned"),
+        "market_trade_time": profile.get("market_trade_time"),
         "spot_price": profile.get("spot_price"),
         "call_wall": profile.get("call_wall"),
         "call_wall_gex_m": profile.get("call_wall_gex_m"),
@@ -308,31 +260,23 @@ def record_gamma_snapshot(ticker: str, profile: dict) -> bool:
         "current_iv": profile.get("current_iv"),
         "iv_rank": profile.get("iv_rank"),
         "iv_percentile": profile.get("iv_percentile"),
+        "iv_vs_rv_percentile": profile.get("iv_vs_rv_percentile", profile.get("iv_percentile")),
+        "iv_vs_rv_range_position": profile.get("iv_vs_rv_range_position", profile.get("iv_rank")),
+        "rv_lookback_low": profile.get("rv_lookback_low"),
+        "rv_lookback_high": profile.get("rv_lookback_high"),
+        "rv_sample_count": profile.get("rv_sample_count"),
         "vol_regime": profile.get("vol_regime"),
         "strikes": strikes_compact
     }
 
-    # If today already exists, update it with latest intraday print; otherwise append
-    updated = False
-    for idx, ex in enumerate(t_hist):
-        if ex.get("date") == today_str:
-            t_hist[idx] = entry
-            updated = True
-            break
-
-    if not updated:
-        t_hist.append(entry)
-
-    # Prune snapshots older than 7 days and cap at 7 entries
+    key = f"gamma/{t_up}/{today_str}.json"
+    path = Path(get_history_filepath()).parent / key
     try:
-        curr_dt = datetime.strptime(today_str, "%Y-%m-%d")
-        cutoff_date = (curr_dt - timedelta(days=7)).strftime("%Y-%m-%d")
-        t_hist = [ex for ex in t_hist if ex.get("date", "") >= cutoff_date]
-    except Exception:
-        pass
-    t_hist = sorted(t_hist, key=lambda x: x.get("date", ""))[-7:]
-    history[t_up] = t_hist
-    return save_gamma_history(history)
+        write_atomic(path, json.dumps(entry, allow_nan=False).encode("utf-8"))
+        return not get_blob_token() or persist_file_to_cloud(path, key)
+    except (OSError, ValueError, TypeError) as e:
+        print(f"[Gamma Tracker] Error saving {key}: {e}")
+        return False
 
 
 def compute_gamma_shift(ticker: str) -> dict:
@@ -361,7 +305,11 @@ def compute_gamma_shift(ticker: str) -> dict:
         }
 
     curr = history[-1]
-    is_baseline_only = len(history) < 2
+    comparable_previous = (
+        len(history) >= 2
+        and curr["source"] == history[-2]["source"] == "yfinance_options_chain"
+    )
+    is_baseline_only = not comparable_previous
     prev = history[-2] if not is_baseline_only else curr
 
     # Price shifts
@@ -415,22 +363,22 @@ def compute_gamma_shift(ticker: str) -> dict:
     net_delta = net_c - net_p
 
     if is_baseline_only:
-        velocity_label = "INITIAL SNAPSHOT"
-        velocity_desc = f"{format_signed_currency(net_c, 'B', 2)} Net GEX — Initial baseline snapshot recorded."
+        velocity_label = "NO COMPARABLE SNAPSHOT"
+        velocity_desc = "Session change requires two options-chain snapshots."
     elif net_delta >= 0.25:
-        velocity_label = "ACCUMULATING LONG GAMMA"
-        velocity_desc = f"{format_signed_currency(net_delta, 'B', 2)} GEX expansion — Dealers absorbing volatility and pinning price."
+        velocity_label = "ESTIMATED GEX INCREASE"
+        velocity_desc = f"Estimated net GEX increased by {format_signed_currency(net_delta, 'B', 2)}."
     elif net_delta <= -0.25:
-        velocity_label = "BLEEDING DEALER GAMMA"
-        velocity_desc = f"{format_signed_currency(net_delta, 'B', 2)} GEX drain — Dealer cushions thinning, volatility risk rising."
+        velocity_label = "ESTIMATED GEX DECREASE"
+        velocity_desc = f"Estimated net GEX changed by {format_signed_currency(net_delta, 'B', 2)}."
     else:
-        velocity_label = "STABLE GEX POSITIONING"
-        velocity_desc = f"{format_signed_currency(net_delta, 'B', 2)} GEX change — Neutral day-over-day dealer inventory shift."
+        velocity_label = "SMALL ESTIMATED GEX CHANGE"
+        velocity_desc = f"Estimated net GEX changed by {format_signed_currency(net_delta, 'B', 2)}."
 
     # Strike-by-Strike ΔGEX (Where did capital move?)
     c_strikes = curr.get("strikes", {})
     p_strikes = prev.get("strikes", {})
-    all_k = set(c_strikes.keys()) | set(p_strikes.keys())
+    all_k = set(c_strikes) | set(p_strikes) if comparable_previous else set()
 
     strike_shifts = []
     for k_s in all_k:
@@ -476,7 +424,7 @@ def compute_gamma_shift(ticker: str) -> dict:
             f"{t_up} Baseline Gamma Profile ({curr.get('date')}): "
             f"Call Wall at ${cw_c:,.2f}, Put Wall at ${pw_c:,.2f}, "
             f"Zero Flip at ${zg_c:,.2f}, Net GEX at {format_signed_currency(net_c, 'B', 2)}. "
-            f"Day-over-Day shift will compare against this baseline upon next trading session."
+            f"Session change requires two options-chain snapshots."
         )
     else:
         synthesis = (
@@ -490,26 +438,29 @@ def compute_gamma_shift(ticker: str) -> dict:
         "ticker": t_up,
         "has_history": True,
         "curr_date": curr.get("date"),
-        "prev_date": prev.get("date"),
+        "prev_date": prev.get("date") if comparable_previous else None,
+        "source": curr["source"],
+        "previous_source": history[-2]["source"] if len(history) >= 2 else None,
+        "has_comparable_previous": comparable_previous,
         "spot_current": spot_c,
-        "spot_previous": spot_p,
-        "spot_change_pct": round(spot_pct, 2),
+        "spot_previous": spot_p if comparable_previous else None,
+        "spot_change_pct": round(spot_pct, 2) if comparable_previous else None,
         "call_wall_current": cw_c,
-        "call_wall_previous": cw_p,
-        "call_wall_shift": round(cw_shift, 2),
+        "call_wall_previous": cw_p if comparable_previous else None,
+        "call_wall_shift": round(cw_shift, 2) if comparable_previous else None,
         "call_wall_status": cw_status,
         "call_wall_signal": cw_signal,
         "put_wall_current": pw_c,
-        "put_wall_previous": pw_p,
-        "put_wall_shift": round(pw_shift, 2),
+        "put_wall_previous": pw_p if comparable_previous else None,
+        "put_wall_shift": round(pw_shift, 2) if comparable_previous else None,
         "put_wall_status": pw_status,
         "put_wall_signal": pw_signal,
         "zero_gamma_current": zg_c,
-        "zero_gamma_previous": zg_p,
-        "zero_gamma_shift": round(zg_shift, 2),
+        "zero_gamma_previous": zg_p if comparable_previous else None,
+        "zero_gamma_shift": round(zg_shift, 2) if comparable_previous else None,
         "net_gex_current_b": round(net_c, 3),
-        "net_gex_previous_b": round(net_p, 3),
-        "net_gex_velocity_b": round(net_delta, 3),
+        "net_gex_previous_b": round(net_p, 3) if comparable_previous else None,
+        "net_gex_velocity_b": round(net_delta, 3) if comparable_previous else None,
         "velocity_label": velocity_label,
         "velocity_desc": velocity_desc,
         "top_calls_accumulating": top_calls_accum,
@@ -519,6 +470,8 @@ def compute_gamma_shift(ticker: str) -> dict:
         "current_iv": curr.get("current_iv"),
         "iv_rank": curr.get("iv_rank"),
         "iv_percentile": curr.get("iv_percentile"),
+        "iv_vs_rv_percentile": curr.get("iv_vs_rv_percentile", curr.get("iv_percentile")),
+        "iv_vs_rv_range_position": curr.get("iv_vs_rv_range_position", curr.get("iv_rank")),
         "vol_regime": curr.get("vol_regime"),
         "history_count": len(history)
     }
@@ -643,16 +596,17 @@ def compute_advanced_gamma_analytics(ticker: str) -> dict:
 
     return {
         "ticker": t_up,
+        "source": curr["source"],
         "spot": spot,
         "net_gex_billions": net_gex_b,
         "net_gex_regime_desc": regime_desc,
-        "net_gex_velocity_b": format_signed_currency(vel_b, "B", 2),
+        "net_gex_velocity_b": format_signed_currency(vel_b, "B", 2) if shift["has_comparable_previous"] else None,
         "velocity_label": shift.get("velocity_label"),
         "call_wall": cw,
-        "call_wall_shift": f"{shift.get('call_wall_shift', 0.0):+.2f}",
+        "call_wall_shift": f"{shift['call_wall_shift']:+.2f}" if shift["has_comparable_previous"] else None,
         "call_wall_status": shift.get("call_wall_status"),
         "put_wall": pw,
-        "put_wall_shift": f"{shift.get('put_wall_shift', 0.0):+.2f}",
+        "put_wall_shift": f"{shift['put_wall_shift']:+.2f}" if shift["has_comparable_previous"] else None,
         "put_wall_status": shift.get("put_wall_status"),
         "zero_gamma_level": zg,
         "pinning_index": {
@@ -761,22 +715,11 @@ def generate_gamma_heatmap_matrix(ticker: str, mode: str = "net_gex", max_days: 
             curr_item = _lookup_strike(s_dict, k)
             c_val = _safe_float(curr_item.get("net_gex"), 0.0)
 
-            is_baseline_col = False
             if mode == "delta_gex":
-                # Day-over-Day Change in Net GEX
-                if idx == 0:
-                    if prior_baseline:
-                        p_dict = prior_baseline.get("strikes", {})
-                        prev_item = _lookup_strike(p_dict, k)
-                        p_val = _safe_float(prev_item.get("net_gex"), 0.0)
-                        val = round(c_val - p_val, 1)
-                    else:
-                        val = 0.0
-                        is_baseline_col = True
-                else:
-                    prev_h = history_slice[idx - 1]
-                    p_dict = prev_h.get("strikes", {})
-                    prev_item = _lookup_strike(p_dict, k)
+                prev_h = history_slice[idx - 1] if idx else prior_baseline
+                val = None
+                if prev_h and prev_h["source"] == h["source"] == "yfinance_options_chain":
+                    prev_item = _lookup_strike(prev_h.get("strikes", {}), k)
                     p_val = _safe_float(prev_item.get("net_gex"), 0.0)
                     val = round(c_val - p_val, 1)
             else:
@@ -791,15 +734,15 @@ def generate_gamma_heatmap_matrix(ticker: str, mode: str = "net_gex", max_days: 
             is_cw = " (CALL WALL PIN)" if abs(k - cw_val) < 0.01 else ""
             is_pw = " (PUT WALL FLOOR)" if abs(k - pw_val) < 0.01 else ""
 
-            val_str = f"ΔNet GEX: {format_signed_currency(val, 'M', 1)}" if mode == "delta_gex" else f"Net GEX: {format_signed_currency(val, 'M', 1)}"
-            if is_baseline_col:
-                val_str += " (Initial Baseline)"
+            val_label = "ΔEstimated GEX" if mode == "delta_gex" else "Estimated GEX"
+            val_str = f"{val_label}: {format_signed_currency(val, 'M', 1) if val is not None else 'Unavailable'}"
+            count_label = "Open interest" if h["source"] == "yfinance_options_chain" else "Snapshot contracts"
 
             hover_text = (
                 f"<b>{date_lbl} — Strike ${k:,.2f}</b>{is_cw}{is_pw}<br>"
                 f"Spot: ${spot_val:,.2f}<br>"
                 f"{val_str}<br>"
-                f"Call OI: {curr_item.get('call_oi', 0):,} | Put OI: {curr_item.get('put_oi', 0):,}"
+                f"{count_label}: {curr_item.get('call_oi', 0):,} calls | {curr_item.get('put_oi', 0):,} puts"
             )
             row_hover.append(hover_text)
 
@@ -811,6 +754,8 @@ def generate_gamma_heatmap_matrix(ticker: str, mode: str = "net_gex", max_days: 
         "mode": mode,
         "dates": dates_labels,
         "dates_raw": dates_raw,
+        "snapshot_sources": [h["source"] for h in history_slice],
+        "snapshot_volume_fallback_contracts": [h.get("volume_fallback_contracts") for h in history_slice],
         "strikes": filtered_strikes,
         "z_matrix": z_matrix,
         "hover_matrix": hover_matrix,
@@ -831,12 +776,12 @@ def get_historical_oi_migration(ticker: str, max_days: int = 5) -> dict:
     - Categorizes accumulation velocity (e.g. Heavy Base Building, Steady Accumulation, Unwinding).
     """
     t_up = ticker.upper().strip()
-    history = load_gamma_history(t_up)
+    history = [row for row in load_gamma_history(t_up) if row["source"] == "yfinance_options_chain"]
     if not history or len(history) < 1:
         return {
             "ticker": t_up,
             "has_data": False,
-            "message": f"Insufficient historical GEX snapshots for {t_up}."
+            "message": f"No verified-source open-interest snapshots for {t_up}."
         }
 
     history_slice = history[-max_days:]
@@ -1012,6 +957,8 @@ def get_historical_oi_migration(ticker: str, max_days: int = 5) -> dict:
         "has_data": True,
         "dates_raw": dates_raw,
         "dates_labels": dates_labels,
+        "snapshot_sources": [h["source"] for h in history_slice],
+        "snapshot_volume_fallback_contracts": [h.get("volume_fallback_contracts") for h in history_slice],
         "num_days": len(dates_raw),
         "spot_price": spot,
         "call_wall": cw,
@@ -1044,7 +991,7 @@ def _seed_ticker_if_needed(ticker: str) -> bool:
     """
     global _HISTORY_CACHE
     t_up = ticker.upper().strip()
-    if t_up in _HISTORY_CACHE and len(_HISTORY_CACHE[t_up]) >= 4:
+    if _HISTORY_CACHE.get(t_up):
         return True
 
     df = load_ticker_data(t_up)
@@ -1142,6 +1089,7 @@ def _seed_ticker_if_needed(ticker: str) -> bool:
 
         sym_history.append({
             "date": date_str,
+            "source": "simulated_ohlcv",
             "timestamp": int(time.time() - (len(tail_df) - idx) * 86400),
             "spot_price": round(close_px, 2),
             "call_wall": round(cw, 2),
@@ -1158,7 +1106,6 @@ def _seed_ticker_if_needed(ticker: str) -> bool:
 
     if sym_history:
         _HISTORY_CACHE[t_up] = sym_history
-        save_gamma_history(_HISTORY_CACHE)
         return True
     return False
 

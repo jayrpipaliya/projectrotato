@@ -4,3 +4,4 @@ pandas
 numpy
 python-dotenv
 yfinance
+exchange-calendars>=4.8,<5

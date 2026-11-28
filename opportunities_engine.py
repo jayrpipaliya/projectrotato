@@ -7,8 +7,9 @@ import numpy as np
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from options_engine import fetch_term_structure, compute_realized_volatilities, compute_iv_rank_and_percentile
-from data_manager import load_ticker_data, PROCESSED_DIR
+from data_manager import PROCESSED_DIR, load_ticker_data
+from durable_storage import write_atomic
+from options_engine import compare_iv_to_realized_volatility, compute_realized_volatilities, fetch_term_structure
 
 DEFAULT_UNIVERSE = [
     # Benchmark Indexes & Macro ETFs (Apex Options Volume)
@@ -27,6 +28,11 @@ DEFAULT_UNIVERSE = [
 OPPORTUNITIES_FILE = Path(PROCESSED_DIR) / "opportunities.json"
 BASE_PROCESSED_FILE = Path(__file__).resolve().parent / "processed_data" / "opportunities.json"
 
+
+def _below_rv_median(*percentiles):
+    return any(value is not None and value <= 50 for value in percentiles)
+
+
 def _scan_single_ticker(ticker):
     """Scans a single ticker across expirations for volatility discounts and mispricings."""
     try:
@@ -44,9 +50,9 @@ def _scan_single_ticker(ticker):
 
         front_iv = float(term_df['ATM_IV'].iloc[0])
         front_dte = int(term_df['DTE'].iloc[0])
-        iv_stats = compute_iv_rank_and_percentile(ticker, current_iv_pct=front_iv)
-        front_iv_pct = float(iv_stats.get('iv_percentile', 50.0))
-        front_iv_rank = float(iv_stats.get('iv_rank', 50.0))
+        iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=front_iv)
+        front_iv_pct = iv_stats['iv_vs_rv_percentile']
+        front_iv_rank = iv_stats['iv_vs_rv_range_position']
         vol_regime = iv_stats.get('vol_regime', 'Neutral Volatility')
 
         ticker_opps = []
@@ -83,32 +89,32 @@ def _scan_single_ticker(ticker):
             ratio_1y = round(atm_iv / max(hv_1y, 0.1), 2)
             term_spread = round(atm_iv - front_iv, 1)
 
-            contract_iv_stats = compute_iv_rank_and_percentile(ticker, current_iv_pct=atm_iv)
-            contract_iv_pct = float(contract_iv_stats.get('iv_percentile', 50.0))
-            contract_iv_rank = float(contract_iv_stats.get('iv_rank', 50.0))
+            contract_iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=atm_iv)
+            contract_iv_pct = contract_iv_stats['iv_vs_rv_percentile']
+            contract_iv_rank = contract_iv_stats['iv_vs_rv_range_position']
 
-            # Edge score: rewards low IV/HV ratio, negative term spread (backwardation), low contract IV percentile, and high liquidity
+            # Reward IV below historical realized vol alongside relative discounts, inversion, and open interest.
             discount_pts = max(0.0, clean_hv - atm_iv)
             inversion_pts = max(0.0, front_iv - atm_iv)
             edge_score = (
                 (1.15 - ratio_clean) * 45.0
                 + (discount_pts * 1.5)
                 + (inversion_pts * 1.0)
-                + ((100.0 - contract_iv_pct) * 0.20)
+                + ((100.0 - contract_iv_pct) * 0.20 if contract_iv_pct is not None else 0.0)
                 + min(np.log10(max(oi, 10.0)) * 2.0, 10.0)
             )
 
             # Strategic categorization
             is_discount = (ratio_clean < 1.0 or spread_clean < 0)
-            is_low_vol = (contract_iv_pct <= 50.0 or front_iv_pct <= 50.0)
+            is_low_vol = _below_rv_median(contract_iv_pct, front_iv_pct)
             is_inverted = (term_spread <= -1.5)
 
             if is_discount and is_low_vol:
                 opp_type = "double_edge"
                 type_badge = "Double Edge Prime"
-                edge_tier = "Prime Double Edge (IV < HV & Low 1Y Vol)"
+                edge_tier = "Prime Double Edge (IV < HV & RV Median)"
                 tier_tone = "mint"
-                strategy = "Prime Vol Arbitrage: Outright LEAP or Diagonal (Cheap IV + Low 1Y Regime)"
+                strategy = "IV below recent realized volatility and its historical median"
             elif is_discount and is_inverted:
                 opp_type = "relative_discount"
                 type_badge = "Term & Realized Discount"
@@ -123,10 +129,10 @@ def _scan_single_ticker(ticker):
                 strategy = "Long Variance / Calendar Long Leg (IV < Clean Realized HV)"
             elif is_low_vol:
                 opp_type = "low_vol"
-                type_badge = "Absolute Low Vol"
-                edge_tier = "Low Vol Percentile Regime"
+                type_badge = "IV Below RV Median"
+                edge_tier = "IV Below Historical Realized-Vol Median"
                 tier_tone = "sky"
-                strategy = "Outright Long Option / LEAP Swing Accumulation (Low 1Y Regime)"
+                strategy = "Front or contract IV below the historical realized-vol median"
             elif is_inverted:
                 opp_type = "term_inversion"
                 type_badge = "Term Inversion"
@@ -157,12 +163,14 @@ def _scan_single_ticker(ticker):
                 "vrp_1y": spread_1y,
                 "ratio_clean": ratio_clean,
                 "ratio_1y": ratio_1y,
-                "front_iv_percentile": round(front_iv_pct, 1),
-                "front_iv_rank": round(front_iv_rank, 1),
-                "contract_iv_percentile": round(contract_iv_pct, 1),
-                "contract_iv_rank": round(contract_iv_rank, 1),
-                "iv_percentile": round(front_iv_pct, 1),
-                "iv_rank": round(front_iv_rank, 1),
+                "front_iv_vs_rv_percentile": front_iv_pct,
+                "contract_iv_vs_rv_percentile": contract_iv_pct,
+                "front_iv_percentile": front_iv_pct,
+                "front_iv_rank": front_iv_rank,
+                "contract_iv_percentile": contract_iv_pct,
+                "contract_iv_rank": contract_iv_rank,
+                "iv_percentile": front_iv_pct,
+                "iv_rank": front_iv_rank,
                 "vol_regime": vol_regime,
                 "total_oi": oi,
                 "total_vol": vol,
@@ -179,13 +187,13 @@ def _scan_single_ticker(ticker):
         print(f"[Opportunities Engine] Error scanning {ticker}: {e}")
         return ticker, []
 
-def scan_volatility_opportunities(universe=None):
+def scan_volatility_opportunities(universe=None, *, save=True):
     """
     Scans the options universe across 3-Month (~90D), 6-Month (~180D), and LEAP (1Y+) horizons.
     Identifies contracts where Implied Volatility is cheap relative to:
     1. Realized Historical Volatility (IV < Clean HV30 or IV/HV < 1.0)
     2. 1-Year Normal Realized Volatility (IV < HV 1Y)
-    3. 1-Year IV Percentile (Low Volatility Regime)
+    3. Current implied volatility compared with historical realized volatility.
     """
     tickers = universe or DEFAULT_UNIVERSE
     opportunities = []
@@ -223,8 +231,8 @@ def scan_volatility_opportunities(universe=None):
 
     relative_discount_count = sum(1 for o in opportunities if o['ratio_clean'] < 1.0)
     inverted_count = sum(1 for o in opportunities if o['term_spread'] < -1.0)
-    low_vol_count = sum(1 for o in opportunities if o['contract_iv_percentile'] <= 50.0 or o['front_iv_percentile'] <= 50.0)
-    double_edge_count = sum(1 for o in opportunities if o['ratio_clean'] < 1.0 and (o['contract_iv_percentile'] <= 50.0 or o['front_iv_percentile'] <= 50.0))
+    low_vol_count = sum(_below_rv_median(o['contract_iv_vs_rv_percentile'], o['front_iv_vs_rv_percentile']) for o in opportunities)
+    double_edge_count = sum(o['ratio_clean'] < 1.0 and _below_rv_median(o['contract_iv_vs_rv_percentile'], o['front_iv_vs_rv_percentile']) for o in opportunities)
 
     # Actionable Trade Strip
     # 1. Prime Calendar Setup (3M or 6M tenor, deep term inversion, IV < HV)
@@ -335,7 +343,8 @@ def scan_volatility_opportunities(universe=None):
         "ticker": top_crush['ticker'] if top_crush else "—",
         "front_iv": top_crush['front_iv'] if top_crush else 0.0,
         "front_dte": top_crush.get('front_dte', 1) if top_crush else 1,
-        "front_iv_percentile": top_crush.get('front_iv_percentile', 100.0) if top_crush else 100.0,
+        "front_iv_vs_rv_percentile": top_crush.get('front_iv_vs_rv_percentile'),
+        "front_iv_percentile": top_crush.get('front_iv_percentile'),
         "term_spread": top_crush['term_spread'] if top_crush else 0.0,
         "back_exp": top_crush['expiration'] if top_crush else "",
         "back_iv": top_crush['atm_iv'] if top_crush else 0.0
@@ -366,20 +375,8 @@ def scan_volatility_opportunities(universe=None):
         "opportunities": opportunities
     }
 
-    # Save to disk across candidate cache paths
-    candidates = [
-        Path(PROCESSED_DIR) / "opportunities.json",
-        Path(__file__).resolve().parent / "processed_data" / "opportunities.json",
-        Path(__file__).resolve().parent / ".runtime" / "opportunities.json"
-    ]
-    for fpath in candidates:
-        try:
-            fpath.parent.mkdir(parents=True, exist_ok=True)
-            with open(fpath, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            print(f"[Opportunities Engine] Saved {len(opportunities)} opportunities to {fpath}")
-        except Exception as e:
-            print(f"[Opportunities Engine] Failed saving to {fpath}: {e}")
+    if save:
+        write_atomic(OPPORTUNITIES_FILE, json.dumps(payload, allow_nan=False).encode("utf-8"))
 
     return payload
 

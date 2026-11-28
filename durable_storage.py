@@ -2,12 +2,30 @@
 import os
 import json
 import logging
+import re
+import tempfile
+from datetime import datetime
+from threading import Lock
+from time import monotonic
 import urllib.request
 import urllib.parse
 from pathlib import Path
 
 logger = logging.getLogger("double_edge.storage")
 BLOB_ENDPOINT = "https://blob.vercel-storage.com"
+_restore_checks = {}
+_restore_lock = Lock()
+
+
+def write_atomic(path: Path, content: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temporary:
+            temporary.write(content)
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
 
 
 def get_blob_token():
@@ -31,7 +49,7 @@ def blob_list(prefix=""):
         return []
 
 
-def blob_put(pathname, content, content_type="application/octet-stream"):
+def blob_put(pathname, content, content_type="application/octet-stream", *, overwrite=True, if_match=None):
     token = get_blob_token()
     if not token:
         return None
@@ -45,11 +63,13 @@ def blob_put(pathname, content, content_type="application/octet-stream"):
             "Authorization": f"Bearer {token}",
             "x-vercel-blob-access": "private",
             "x-add-random-suffix": "0",
-            "x-allow-overwrite": "1",
+            "x-allow-overwrite": "1" if overwrite else "0",
             "Content-Type": content_type,
         },
         method="PUT",
     )
+    if if_match:
+        req.add_header("x-if-match", if_match)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
@@ -58,14 +78,15 @@ def blob_put(pathname, content, content_type="application/octet-stream"):
         return None
 
 
-def blob_get(download_url):
+def blob_get(download_url, *, with_etag=False):
     token = get_blob_token()
     if not token:
         return None
     req = urllib.request.Request(download_url, headers={"Authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read()
+            content = resp.read()
+            return (content, resp.headers.get("ETag")) if with_etag else content
     except Exception as e:
         logger.warning(f"[Storage] Failed to get blob {download_url}: {e}")
         return None
@@ -87,14 +108,15 @@ def sync_cloud_to_local(runtime_dir: Path, raw_dir: Path = None):
             target = None
             if pathname in ("gamma_history.json", "opportunities.json", "spy_rsp.csv", "qqq_rsp.csv", "iwm_qqq.csv"):
                 target = runtime_dir / pathname
-            elif raw_dir and pathname.endswith("_us_d.csv"):
+            elif re.fullmatch(r"gamma/[A-Z0-9.\-]{1,15}/\d{4}-\d{2}-\d{2}\.json", pathname):
+                target = runtime_dir / pathname
+            elif raw_dir and re.fullmatch(r"[a-z0-9.\-]+_us_d\.csv", pathname):
                 target = raw_dir / pathname
 
             if target:
                 content = blob_get(url)
                 if content:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(content)
+                    write_atomic(target, content)
                     restored += 1
         except Exception as e:
             logger.warning(f"[Storage] Error restoring {pathname}: {e}")
@@ -123,3 +145,37 @@ def persist_gamma_history(runtime_dir: Path):
     if gamma_file.is_file():
         return persist_file_to_cloud(gamma_file, "gamma_history.json")
     return False
+
+
+def restore_auxiliary(runtime_dir: Path, prefix: str):
+    if not get_blob_token():
+        return
+    with _restore_lock:
+        now = monotonic()
+        if now < _restore_checks.get(prefix, 0):
+            return
+        _restore_checks[prefix] = now + 60
+    for row in blob_list(prefix):
+        name = row.get("pathname", "")
+        if name != "opportunities.json" and not re.fullmatch(r"gamma/[A-Z0-9.\-]{1,15}/\d{4}-\d{2}-\d{2}\.json", name):
+            continue
+        if not name.startswith(prefix) or any(part in (".", "..") for part in name.split("/")):
+            continue
+        target = runtime_dir / name
+        if name.startswith("gamma/") and target.exists() and row.get("uploadedAt"):
+            try:
+                if datetime.fromisoformat(row["uploadedAt"]).timestamp() <= target.stat().st_mtime:
+                    continue
+            except (OSError, ValueError):
+                pass
+        content = blob_get(row["url"]) if row.get("url") else None
+        if not content:
+            continue
+        try:
+            if target.exists() and name == "opportunities.json":
+                previous = json.loads(target.read_bytes())
+                if json.loads(content)["scan_timestamp"] <= previous.get("scan_timestamp", 0):
+                    continue
+            write_atomic(target, content)
+        except (KeyError, OSError, ValueError):
+            logger.warning("Could not restore %s", name)

@@ -1,4 +1,5 @@
 """Reuse the original dashboard's market endpoints in the redesigned preview with durable cloud storage."""
+import hmac
 import math
 import os
 import re
@@ -9,6 +10,10 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from dotenv import load_dotenv
+
+load_dotenv()
 
 HERE = Path(__file__).resolve().parent
 STAGED = (HERE / "legacy_dashboard" / "index.py").is_file()
@@ -17,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 import data_manager
 import durable_storage
+from market_publication import read_publication, restore_market
 
 # Keep generated ratios and gamma history in isolated runtime directory.
 runtime = Path('/tmp/double-edge-preview') if os.environ.get('VERCEL') else HERE / '.runtime'
@@ -45,6 +51,24 @@ else:
 from data_manager import load_ticker_data
 
 app = FastAPI(title="Double Edge Preview API")
+
+
+@app.middleware("http")
+async def pin_market_publication(request: Request, call_next):
+    if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/"):
+        return await call_next(request)
+    await run_in_threadpool(restore_market, runtime)
+    if request.url.path == "/api/opportunities":
+        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json")
+    elif gamma_route := re.match(r"^/api/gamma/([A-Za-z0-9.\-]{1,15})(?:/|$)", request.url.path):
+        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, f"gamma/{gamma_route[1].upper()}/")
+    context = data_manager.market_read_version.set(read_publication(runtime))
+    try:
+        return await call_next(request)
+    finally:
+        data_manager.market_read_version.reset(context)
+
+
 READ_PATHS = {
     "/api/market-data", "/api/confluence", "/api/ratio/{ratio_name}",
     "/api/ticker/{ticker}", "/api/gamma/{ticker}", "/api/gamma/{ticker}/shift",
@@ -56,6 +80,7 @@ READ_PATHS = {
 for route in legacy.app.routes:
     if route.path in READ_PATHS and getattr(route, "methods", None) == {"GET"}:
         app.add_api_route(route.path, route.endpoint, methods=["GET"])
+app.add_api_route("/api/options/{ticker}/forward", legacy.api_options_forward, methods=["POST"])
 
 
 @app.get("/api/preview/history/{ticker}")
@@ -73,76 +98,58 @@ def history(ticker: str):
     return {"ticker": ticker, "rows": rows}
 
 
-def is_sync_request(request: Request):
+def authorized_refresh(request: Request):
+    secret = os.environ.get("CRON_SECRET")
+    provided = request.headers.get("authorization", "")
+    if secret:
+        return hmac.compare_digest(provided.encode(), f"Bearer {secret}".encode())
+    if os.environ.get("VERCEL"):
+        return False
     origin = request.headers.get("origin")
-    expected = f"{request.url.scheme}://{request.headers.get('host', '')}"
-    return origin == expected and request.headers.get("x-preview-sync") == "1"
+    return (request.client and request.client.host in {"127.0.0.1", "::1"}
+            and origin == f"{request.url.scheme}://{request.headers.get('host', '')}"
+            and request.headers.get("x-preview-sync") == "1")
 
 
 @app.post("/api/preview/sync-csv")
 def sync_csv(request: Request):
-    if not is_sync_request(request):
-        return JSONResponse({"message": "Use the dashboard sync button."}, status_code=403)
-    result = legacy.api_sync_csv()
-    if isinstance(result, JSONResponse):
-        return result
-    return {"message": f"CSV cache reloaded for {result['loaded_count']} tickers. The hosted build reads its packaged CSVs."}
-
-
-@app.post("/api/preview/sync-yfinance")
-def sync_yfinance(request: Request):
-    if not is_sync_request(request):
-        return JSONResponse({"message": "Use the dashboard sync button."}, status_code=403)
-    return run_yfinance()
-
-
-# The local Node preview uses this original route name.
-@app.post("/api/sync-data", include_in_schema=False)
-def local_yfinance(request: Request):
-    if request.client and request.client.host != "127.0.0.1" and not os.environ.get("VERCEL"):
-        return JSONResponse({"message": "Local dashboard sync only."}, status_code=403)
-    return run_yfinance()
-
-
-def run_yfinance():
-    result = legacy.api_sync_data({"scope": "core"})
-    if isinstance(result, JSONResponse):
-        return result
-
-    # Regenerate synthetic ratios from fresh ticker data
-    try:
-        data_manager.generate_synthetic_ratios()
-    except Exception as e:
-        print(f"[Sync] Error generating synthetic ratios: {e}")
-
+    if not authorized_refresh(request):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
     legacy._CACHE.clear()
+    return {"message": "Saved market data reloaded."}
 
-    # Persist updated files to durable cloud storage if configured
-    persisted_count = 0
-    if durable_storage.get_blob_token():
-        try:
-            for ratio in ('opportunities.json', 'spy_rsp.csv', 'qqq_rsp.csv', 'iwm_qqq.csv'):
-                f = runtime / ratio
-                if f.is_file() and durable_storage.persist_file_to_cloud(f, ratio):
-                    persisted_count += 1
-            if raw_writable.is_dir():
-                for p in raw_writable.glob("*_us_d.csv"):
-                    if durable_storage.persist_file_to_cloud(p, p.name):
-                        persisted_count += 1
-            durable_storage.persist_gamma_history(runtime)
-        except Exception as e:
-            print(f"[Storage] Cloud persistence warning: {e}")
 
-    storage_note = (
-        f" Persisted {persisted_count} files to Vercel Blob."
-        if persisted_count > 0
-        else (" Persisted to Vercel Blob." if durable_storage.get_blob_token() else " Saved to runtime cache.")
-    )
-    msg = (
-        f"Synced {result.get('updated_count', 0)} of {result.get('total', 0)} tickers "
-        f"from yfinance (latest: {result.get('last_date', 'today')}).{storage_note}"
-    )
-    return {"message": msg, **result}
+@app.get("/api/cron/market-refresh", include_in_schema=False)
+@app.post("/api/preview/sync-yfinance")
+@app.post("/api/sync-data", include_in_schema=False)
+def sync_yfinance(request: Request):
+    if not authorized_refresh(request):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    from update_data import refresh_dashboard
+    try:
+        summary = refresh_dashboard()
+        legacy._CACHE.clear()
+        if summary["updated_count"] == 0:
+            return JSONResponse(summary, status_code=503)
+        return summary
+    except RuntimeError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    except Exception:
+        return JSONResponse({"message": "Market refresh failed. The last published snapshot remains available."}, status_code=503)
+
+
+@app.get("/api/cron/opportunities-refresh", include_in_schema=False)
+def sync_opportunities(request: Request):
+    if not authorized_refresh(request):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    from update_data import refresh_opportunities
+    try:
+        restore_market(runtime, force=True)
+        return refresh_opportunities()
+    except RuntimeError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    except Exception:
+        return JSONResponse({"message": "Opportunities refresh failed."}, status_code=503)
 
 
 public_dir = ROOT / "public"

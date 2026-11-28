@@ -1,8 +1,14 @@
 import os
 import glob
+import re
+from functools import lru_cache
+from contextvars import ContextVar
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import yfinance as yf
+from exchange_calendars import get_calendar
+from market_publication import publication_dir, publish_market, read_publication
 try:
     cache_dir = "/tmp" if (os.path.exists("/tmp") or os.name != "nt") else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
     try:
@@ -35,6 +41,12 @@ MACRO_ASSETS = ["GLD", "USO", "TLT", "IBIT"]
 
 # Fast in-memory cache for serverless environments (e.g. Vercel read-only containers)
 _IN_MEMORY_TICKER_DATA: dict[str, pd.DataFrame] = {}
+market_read_version = ContextVar("market_read_version", default=None)
+
+
+def current_publication():
+    version = market_read_version.get()
+    return read_publication(Path(PROCESSED_DIR)) if version is None else version
 
 # Map ticker to filename pattern in raw_csv: <ticker_lower>_us_d.csv
 def ticker_to_filename(ticker: str) -> str:
@@ -54,6 +66,13 @@ def load_ticker_data(ticker: str) -> pd.DataFrame:
     """Load daily OHLCV dataframe for a given ticker from in-memory cache, /tmp, or raw_csv."""
     ticker_up = ticker.upper()
     ticker_clean = ticker_up.replace('/', '_')
+    if ticker_clean in {"SPY_RSP", "QQQ_RSP", "IWM_QQQ"} or re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", ticker_clean):
+        manifest = current_publication()
+        if manifest:
+            name = ticker_clean.lower() + (".csv" if "_" in ticker_clean else "_us_d.csv")
+            published = publication_dir(Path(PROCESSED_DIR), manifest["snapshot_id"]) / name
+            if published.is_file():
+                return pd.read_csv(published, parse_dates=["Date"])
     if ticker_up in _IN_MEMORY_TICKER_DATA:
         df = _IN_MEMORY_TICKER_DATA[ticker_up].copy()
         if "Date" in df.columns:
@@ -112,111 +131,115 @@ def load_ticker_data(ticker: str) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
+PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
+PRICE_BASIS = "yfinance_auto_adjusted"
+
+
+@lru_cache(maxsize=1)
+def equity_calendar():
+    return get_calendar("XNYS", start="1950-01-01", end="2100-01-01")
+
+
+def last_completed_session(now=None):
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    calendar = equity_calendar()
+    session = calendar.date_to_session(now.tz_convert("America/New_York").date(), direction="previous")
+    if now < calendar.session_close(session) + pd.Timedelta(minutes=20):
+        session = calendar.previous_session(session)
+    return session
+
+
+def extract_yahoo_bars(download, ticker):
+    if isinstance(download.columns, pd.MultiIndex):
+        level = next((i for i in range(download.columns.nlevels) if ticker in download.columns.get_level_values(i)), None)
+        download = download.xs(ticker, axis=1, level=level) if level is not None else pd.DataFrame()
+    if download.empty or not set(PRICE_COLUMNS).issubset(download.columns):
+        raise ValueError("Provider returned no complete OHLCV columns")
+    bars = download[PRICE_COLUMNS].apply(pd.to_numeric, errors="coerce").dropna(how="all")
+    bars = bars.rename_axis("Date").reset_index()
+    bars["Date"] = pd.to_datetime(bars["Date"]).dt.tz_localize(None).dt.normalize()
+    return bars
+
+
+def validate_daily_bars(bars, completed_session, first_session=None):
+    bars = bars.loc[bars["Date"] <= completed_session].sort_values("Date").reset_index(drop=True)
+    if bars.empty or bars["Date"].duplicated().any():
+        raise ValueError("No completed daily bars or duplicate sessions")
+    calendar = equity_calendar()
+    actual = pd.DatetimeIndex(bars["Date"])
+    expected = calendar.sessions_in_range(first_session if first_session is not None else actual[0], completed_session)
+    if len(expected.difference(actual)) or len(actual.difference(calendar.sessions_in_range(actual[0], completed_session))):
+        raise ValueError("Provider history has missing or unexpected market sessions")
+    values = bars[PRICE_COLUMNS]
+    if (not np.isfinite(values.to_numpy()).all() or (values["Volume"] < 0).any()
+            or (values[PRICE_COLUMNS[:4]] <= 0).any().any()
+            or (values["High"] < values[["Open", "Low", "Close"]].max(axis=1)).any()
+            or (values["Low"] > values[["Open", "High", "Close"]].min(axis=1)).any()):
+        raise ValueError("Provider history contains invalid OHLCV bars")
+    return bars
+
+
 def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[dict]:
-    """
-    Downloads incremental updates for all requested tickers in ONE single fast batch request (< 2 seconds).
-    Updates in-memory DataFrames and writes to disk (or /tmp on serverless read-only platforms).
-    """
-    if tickers is None:
-        tickers = MAG_7 + INDEXES + SECTORS + MACRO_ASSETS
-
+    """Validate adjusted series and publish one complete, versioned market dataset."""
+    tickers = list(dict.fromkeys(tickers if tickers is not None else MAG_7 + INDEXES + SECTORS + MACRO_ASSETS))
+    if not tickers:
+        return []
+    runtime = Path(PROCESSED_DIR)
+    previous = read_publication(runtime)
+    session = last_completed_session()
+    assets = dict(previous.get("assets", {}))
+    histories = {ticker: load_ticker_data(ticker) for ticker in set(tickers) | set(assets)}
+    incremental = [t for t in tickers if not histories[t].empty and assets.get(t, {}).get("price_basis") == PRICE_BASIS]
+    full = [t for t in tickers if t not in incremental]
+    start = min((histories[t]["Date"].iloc[-1] for t in incremental), default=session) - pd.Timedelta(days=10)
+    settings = {"auto_adjust": True, "progress": False, "timeout": 15}
+    recent_download = yf.download(incremental, start=start.date(), **settings) if incremental else pd.DataFrame()
+    full_download = yf.download(full, period="max", **settings) if full else pd.DataFrame()
     results = []
-    try:
-        batch_df = yf.download(tickers, period="5d", progress=False, timeout=15)
-        if batch_df.empty:
-            return [{"ticker": t, "status": "empty"} for t in tickers]
-
-        writable_dir = RAW_CSV_DIR
+    for ticker in tickers:
+        old = histories[ticker]
         try:
-            test_path = os.path.join(RAW_CSV_DIR, ".write_test")
-            with open(test_path, "w") as f:
-                f.write("1")
-            os.remove(test_path)
-        except Exception:
-            writable_dir = os.path.join("/tmp", "raw_csv")
-            try:
-                os.makedirs(writable_dir, exist_ok=True)
-            except Exception:
-                pass
-
-        for t in tickers:
-            try:
-                sub = pd.DataFrame()
-                for col in ["Open", "High", "Low", "Close", "Volume"]:
-                    if (col, t) in batch_df.columns:
-                        sub[col] = batch_df[(col, t)]
-                    elif (t, col) in batch_df.columns:
-                        sub[col] = batch_df[(t, col)]
-                    elif col in batch_df.columns and not isinstance(batch_df.columns, pd.MultiIndex):
-                        sub[col] = batch_df[col]
-
-                if sub.empty or "Close" not in sub.columns:
-                    results.append({"ticker": t, "status": "up_to_date", "added_rows": 0})
-                    continue
-
-                sub = sub.dropna(subset=["Close"]).reset_index()
-                if sub.empty:
-                    results.append({"ticker": t, "status": "up_to_date", "added_rows": 0})
-                    continue
-
-                if "Date" not in sub.columns:
-                    if "Datetime" in sub.columns:
-                        sub["Date"] = sub["Datetime"]
-                    elif "index" in sub.columns:
-                        sub["Date"] = sub["index"]
-                    elif len(sub.columns) > 0:
-                        sub["Date"] = sub.index
-
-                sub["Date"] = pd.to_datetime(sub["Date"])
-                for col in ["Open", "High", "Low", "Close", "Volume"]:
-                    if col in sub.columns:
-                        sub[col] = pd.to_numeric(sub[col], errors="coerce")
-
-                existing = load_ticker_data(t)
-                if existing.empty:
-                    combined = sub
+            if ticker in incremental:
+                bars = extract_yahoo_bars(recent_download, ticker)
+                old_close = old.set_index("Date")["Close"]
+                new_close = bars.set_index("Date")["Close"]
+                overlap = old_close.index.intersection(new_close.index)
+                if len(overlap) and np.allclose(old_close.loc[overlap], new_close.loc[overlap], rtol=0.000001):
+                    bars = validate_daily_bars(bars, session, old["Date"].iloc[-1])
+                    bars = pd.concat([old.loc[~old["Date"].isin(bars["Date"])], bars], ignore_index=True).sort_values("Date")
                 else:
-                    existing = existing.copy()
-                    if "Date" in existing.columns:
-                        existing["Date"] = pd.to_datetime(existing["Date"])
-                        combined = pd.concat([existing[~existing["Date"].isin(sub["Date"])], sub], ignore_index=True)
-                    else:
-                        combined = sub
+                    revised = yf.download([ticker], period="max", **settings)
+                    bars = validate_daily_bars(extract_yahoo_bars(revised, ticker), session)
+            else:
+                bars = validate_daily_bars(extract_yahoo_bars(full_download, ticker), session)
+            histories[ticker] = bars
+            as_of = bars["Date"].iloc[-1].date().isoformat()
+            assets[ticker] = {"as_of": as_of, "source": "yfinance", "price_basis": PRICE_BASIS}
+            results.append({"ticker": ticker, "status": "updated", "last_date": as_of,
+                            "added_rows": len(bars) if old.empty else int((bars["Date"] > old["Date"].iloc[-1]).sum())})
+        except (KeyError, ValueError) as exc:
+            if not old.empty:
+                assets[ticker] = {**assets.get(ticker, {"source": "legacy_csv", "as_of": old["Date"].iloc[-1].date().isoformat()}),
+                                  "refresh_error": str(exc)}
+            results.append({"ticker": ticker, "status": "error", "error": str(exc)})
 
-                combined = combined.drop_duplicates(subset=["Date"]).sort_values("Date").reset_index(drop=True)
-                combined["Date"] = pd.to_datetime(combined["Date"])
-                _IN_MEMORY_TICKER_DATA[t.upper()] = combined
-
-                try:
-                    target_file = os.path.join(writable_dir, f"{t.lower()}_us_d.csv")
-                    csv_df = combined.copy()
-                    csv_df["Date"] = csv_df["Date"].dt.strftime("%Y-%m-%d")
-                    csv_df.to_csv(target_file, index=False)
-                except Exception:
-                    pass
-
-                last_dt = combined["Date"].iloc[-1]
-                last_dt_str = last_dt.strftime("%Y-%m-%d") if hasattr(last_dt, "strftime") else str(last_dt)[:10]
-
-                results.append({
-                    "ticker": t,
-                    "status": "updated",
-                    "added_rows": len(sub),
-                    "last_date": last_dt_str
-                })
-            except Exception as ticker_err:
-                results.append({"ticker": t, "status": "error", "error": str(ticker_err)})
-
-    except Exception as e:
-        results.append({"error": str(e)})
-
-    # Recalculate synthetic ratios in-memory and on disk
-    try:
-        generate_synthetic_ratios()
-    except Exception as e:
-        results.append({"error": f"Synthetic ratio recalculation warning: {str(e)}"})
-
+    if any(result["status"] == "updated" for result in results):
+        files = {
+            f"{ticker.lower()}_us_d.csv": frame.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
+            for ticker, frame in histories.items() if not frame.empty
+        }
+        adjusted = {ticker: frame for ticker, frame in histories.items()
+                    if assets.get(ticker, {}).get("price_basis") == PRICE_BASIS}
+        files.update(generate_synthetic_ratios(adjusted))
+        for ratio in ("SPY_RSP", "QQQ_RSP", "IWM_QQQ"):
+            name = f"{ratio.lower()}.csv"
+            if name not in files:
+                saved = load_ticker_data(ratio)
+                if not saved.empty:
+                    files[name] = saved.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
+        publish_market(runtime, files, assets, session.date().isoformat(), previous)
     return results
+
 
 def update_single_ticker(ticker: str, force: bool = False) -> dict:
     """Fetch incremental daily updates from yfinance and append to CSV."""
@@ -303,17 +326,18 @@ def update_all_tickers(tickers: list[str] = None, progress_callback=None, force:
     generate_synthetic_ratios()
     return results
 
-def generate_synthetic_ratios():
+def generate_synthetic_ratios(histories=None):
     """Generates synthetic ratio series: SPY/RSP, QQQ/RSP, IWM/QQQ."""
     pairs = [
         ("SPY", "RSP", "SPY_RSP"),
         ("QQQ", "RSP", "QQQ_RSP"),
         ("IWM", "QQQ", "IWM_QQQ")
     ]
+    files = {}
     for num, den, ratio_name in pairs:
         try:
-            df_num = load_ticker_data(num)
-            df_den = load_ticker_data(den)
+            df_num = load_ticker_data(num) if histories is None else histories.get(num, pd.DataFrame())
+            df_den = load_ticker_data(den) if histories is None else histories.get(den, pd.DataFrame())
             if df_num.empty or df_den.empty:
                 continue
 
@@ -340,6 +364,9 @@ def generate_synthetic_ratios():
 
             ratio_df = merged[["Date", "Open", "High", "Low", "Close", "Volume"]].copy()
             ratio_df["Date"] = pd.to_datetime(ratio_df["Date"])
+            if histories is not None:
+                files[f"{ratio_name.lower()}.csv"] = ratio_df.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
+                continue
             _IN_MEMORY_TICKER_DATA[ratio_name] = ratio_df
             _IN_MEMORY_TICKER_DATA[ratio_name.lower()] = ratio_df
             _IN_MEMORY_TICKER_DATA[ratio_name.replace("_", "/")] = ratio_df
@@ -360,3 +387,4 @@ def generate_synthetic_ratios():
                     pass
         except Exception:
             continue
+    return files

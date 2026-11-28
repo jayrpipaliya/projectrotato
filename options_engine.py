@@ -57,14 +57,26 @@ except Exception:
         return (1.0 / np.sqrt(2.0 * np.pi)) * np.exp(-0.5 * (x ** 2))
 
 # ----------------- IMPLIED VOLATILITY NUMERICAL SOLVER -----------------
-def implied_vol_solver(price, S, K, T, r=0.045, q=0.0075, is_call=True):
+def implied_vol_solver(price, S, K, T, r=0.045, q=0.0075, is_call=True, strict=False):
     """Numerically inverts Black-Scholes to extract true IV from settlement price when feeds zero out overnight."""
-    if price <= 0 or S <= 0 or K <= 0 or T <= 0:
-        return 0.20
+    if not all(np.isfinite(v) and v > 0 for v in (price, S, K, T)):
+        return None if strict else 0.20
     # Discounted theoretical European lower bound
     disc_intrinsic = max(0.0, S * np.exp(-q * T) - K * np.exp(-r * T)) if is_call else max(0.0, K * np.exp(-r * T) - S * np.exp(-q * T))
     if price <= disc_intrinsic:
-        return 0.06
+        return None if strict else 0.06
+    if strict:
+        # The option price is monotone in IV. Only invert a quote inside the supported bracket.
+        lo, hi = 0.04, 3.0
+        if not black_scholes_price(S, K, T, lo, r, q, is_call) <= price <= black_scholes_price(S, K, T, hi, r, q, is_call):
+            return None
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            if black_scholes_price(S, K, T, mid, r, q, is_call) < price:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
     sigma = 0.22
     for _ in range(20):
         d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
@@ -164,12 +176,20 @@ def black_scholes_price(S, K, T, sigma, r=0.045, q=0.0075, is_call=True):
     else:
         return float(K * np.exp(-r * T) * norm_cdf(-d2) - S * np.exp(-q * T) * norm_cdf(-d1))
 
-def compute_iv_rank_and_percentile(ticker_symbol, current_iv_pct=None):
-    """
-    Computes 1-Year (252 trading sessions) IV Rank and IV Percentile:
-    - IV Rank = (Current IV - 52w Low IV) / (52w High IV - 52w Low IV) * 100
-    - IV Percentile = % of sessions over past 252 days with IV < Current IV
-    """
+def compute_forward_iv(front_dte, back_dte, front_iv, back_iv):
+    """Return forward IV in percentage points and a status for the variance calculation."""
+    if front_dte < 0 or back_dte <= front_dte:
+        return None, "invalid_tenor"
+    if not all(v is not None and np.isfinite(v) and v > 0 for v in (front_iv, back_iv)):
+        return None, "missing_iv"
+    variance = (back_iv**2 * back_dte - front_iv**2 * front_dte) / (back_dte - front_dte)
+    if not np.isfinite(variance) or variance <= 0:
+        return None, "nonpositive_variance"
+    return float(np.sqrt(variance)), "ok"
+
+
+def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None):
+    """Compare current IV with up to 252 observations of annualized 21-session realized volatility."""
     t_up = str(ticker_symbol).upper().strip()
     df = None
     try:
@@ -178,72 +198,64 @@ def compute_iv_rank_and_percentile(ticker_symbol, current_iv_pct=None):
     except Exception:
         pass
 
-    if df is None or len(df) < 30:
+    if df is None or len(df) < 41:
         try:
-            hist = yf.Ticker(t_up).history(period="1y")
-            if not hist.empty and len(hist) >= 30:
+            hist = yf.Ticker(t_up).history(period="2y")
+            if not hist.empty and (df is None or len(hist) > len(df)):
                 df = hist.reset_index()
         except Exception:
             pass
 
-    if df is None or len(df) < 30:
-        fallback_iv = current_iv_pct if current_iv_pct and current_iv_pct > 0 else 20.0
-        return {
-            'current_iv': round(fallback_iv, 1),
-            'iv_rank': 50.0,
-            'iv_percentile': 50.0,
-            'iv_52w_low': round(fallback_iv * 0.6, 1),
-            'iv_52w_high': round(fallback_iv * 1.8, 1),
-            'vol_regime': 'Neutral Volatility',
-            'style': 'slate'
-        }
+    historical_rv = pd.Series(dtype=float)
+    if df is not None and "Close" in df:
+        close = pd.to_numeric(df["Close"], errors="coerce")
+        returns = close.where(np.isfinite(close) & (close > 0)).pct_change(fill_method=None)
+        historical_rv = (returns.rolling(21).std() * np.sqrt(252) * 100).tail(252).dropna()
 
-    ret = df['Close'].pct_change().dropna()
-    rolling_21 = ret.rolling(21).std() * np.sqrt(252) * 100
-    hist_1y = rolling_21.tail(252).dropna()
-    if len(hist_1y) < 20:
-        hist_1y = rolling_21.dropna()
+    valid_iv = current_iv_pct is not None and np.isfinite(current_iv_pct) and current_iv_pct > 0
+    current_iv = round(float(current_iv_pct), 1) if valid_iv else None
+    rv_min = rv_max = percentile = range_position = None
+    if len(historical_rv) >= 20:
+        rv_min, rv_max = float(historical_rv.min()), float(historical_rv.max())
+        if valid_iv:
+            percentile = round(float((historical_rv < current_iv_pct).mean()) * 100, 1)
+            if rv_max > rv_min:
+                position = (current_iv_pct - rv_min) / (rv_max - rv_min) * 100
+                range_position = round(float(np.clip(position, 0, 100)), 1)
 
-    iv_min = float(hist_1y.min()) if not hist_1y.empty else 10.0
-    iv_max = float(hist_1y.max()) if not hist_1y.empty else 40.0
-
-    if current_iv_pct is None or current_iv_pct <= 0:
-        current_iv_pct = float(rolling_21.iloc[-1]) if not rolling_21.empty else 20.0
-
-    if iv_max > iv_min:
-        ivr = ((current_iv_pct - iv_min) / (iv_max - iv_min)) * 100.0
+    if percentile is None:
+        regime, style = "IV vs. realized volatility unavailable", "slate"
+    elif percentile >= 80:
+        regime, style = "IV above most realized-vol observations", "cherry"
+    elif percentile >= 60:
+        regime, style = "IV above the realized-vol median", "amber"
+    elif percentile <= 20:
+        regime, style = "IV below most realized-vol observations", "mint"
+    elif percentile <= 40:
+        regime, style = "IV below the realized-vol median", "sky"
     else:
-        ivr = 50.0
-    ivr = max(0.0, min(100.0, ivr))
-
-    ivp = float((hist_1y < current_iv_pct).mean() * 100.0) if not hist_1y.empty else 50.0
-    ivp = max(0.0, min(100.0, ivp))
-
-    if ivp >= 80.0:
-        regime = 'Elevated Premium (Top 20% Vol)'
-        style = 'cherry'
-    elif ivp >= 60.0:
-        regime = 'Above Average Vol'
-        style = 'amber'
-    elif ivp <= 20.0:
-        regime = 'Deep Cheap Vol (Bottom 20%)'
-        style = 'mint'
-    elif ivp <= 40.0:
-        regime = 'Below Average Vol'
-        style = 'sky'
-    else:
-        regime = 'Neutral Volatility'
-        style = 'slate'
+        regime, style = "IV near the realized-vol median", "slate"
 
     return {
-        'current_iv': round(current_iv_pct, 1),
-        'iv_rank': round(ivr, 1),
-        'iv_percentile': round(ivp, 1),
-        'iv_52w_low': round(iv_min, 1),
-        'iv_52w_high': round(iv_max, 1),
+        'current_iv': current_iv,
+        'iv_vs_rv_percentile': percentile,
+        'iv_vs_rv_range_position': range_position,
+        'rv_lookback_low': round(rv_min, 1) if rv_min is not None else None,
+        'rv_lookback_high': round(rv_max, 1) if rv_max is not None else None,
+        'rv_sample_count': len(historical_rv),
+        # Keep aliases for existing API consumers and saved snapshots.
+        'iv_percentile': percentile,
+        'iv_rank': range_position,
+        'iv_52w_low': round(rv_min, 1) if rv_min is not None else None,
+        'iv_52w_high': round(rv_max, 1) if rv_max is not None else None,
         'vol_regime': regime,
         'style': style
     }
+
+
+def compute_iv_rank_and_percentile(ticker_symbol, current_iv_pct=None):
+    """Compatibility alias for the IV versus realized volatility comparison."""
+    return compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct)
 
 def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force_refresh=False):
     """
@@ -330,143 +342,92 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
             chain = t.option_chain(exp)
             T = max(dte, 0.5) / 365.25
             local_gex = {}
-            local_calls = []
-            local_puts = []
+            series = {"call": [], "put": []}
+            observed_atm_ivs = []
+            estimated_iv_series = 0
+            latest_trade_ts = None
 
-            calls = chain.calls
-            if not calls.empty:
-                # Dynamic ATM IV fallback estimation
-                atm_sub = calls[(calls["strike"] >= spot_price * 0.96) & (calls["strike"] <= spot_price * 1.04)]
-                valid_atm_ivs = [float(v) for v in atm_sub["impliedVolatility"].dropna() if 0.05 <= float(v) <= 2.5]
-                base_iv = float(np.median(valid_atm_ivs)) if valid_atm_ivs else 0.22
+            for side, contracts in (("call", chain.calls), ("put", chain.puts)):
+                if contracts.empty:
+                    continue
+                atm = contracts[contracts["strike"].between(spot_price * 0.96, spot_price * 1.04)]
+                atm_ivs = atm["impliedVolatility"].dropna()
+                atm_ivs = atm_ivs[atm_ivs.between(0.05, 2.5)]
+                base_iv = float(atm_ivs.median()) if not atm_ivs.empty else 0.22
+                if not atm_ivs.empty:
+                    observed_atm_ivs.append(base_iv)
 
-                calls = calls[(calls["strike"] >= min_strike) & (calls["strike"] <= max_strike)]
-                for _, row in calls.iterrows():
-                    k = float(row["strike"])
-                    val_oi = row.get("openInterest")
-                    val_vol = row.get("volume")
-                    oi = int(val_oi) if (pd.notna(val_oi) and val_oi is not None and float(val_oi) > 0) else 0
-                    vol = int(val_vol) if (pd.notna(val_vol) and val_vol is not None and float(val_vol) > 0) else 0
-                    # Use open interest or active contract volume when overnight clearing hasn't settled OI
-                    eff_contracts = oi if oi > 0 else vol
-                    if eff_contracts <= 0:
+                active = contracts[contracts["strike"].between(min_strike, max_strike)]
+                for _, row in active.iterrows():
+                    strike = float(row["strike"])
+                    oi = int(row["openInterest"]) if pd.notna(row.get("openInterest")) and row["openInterest"] > 0 else 0
+                    vol = int(row["volume"]) if pd.notna(row.get("volume")) and row["volume"] > 0 else 0
+                    count = oi or vol
+                    if count <= 0:
                         continue
-                    val_iv = row.get("impliedVolatility")
-                    if pd.isna(val_iv) or val_iv is None:
-                        iv = base_iv
-                    else:
-                        iv = float(val_iv)
-                    if iv < 0.04 or iv > 2.5:
-                        iv = base_iv
-                    gamma = black_scholes_gamma(spot_price, k, T, iv, q=div_yield)
-                    call_dollar_gex = (spot_price ** 2) * gamma * eff_contracts * 0.01 * 100 / 1_000_000
-                    if k not in local_gex:
-                        local_gex[k] = {"call_gex": 0.0, "put_gex": 0.0, "call_oi": 0, "put_oi": 0}
-                    local_gex[k]["call_gex"] += call_dollar_gex
-                    local_gex[k]["call_oi"] += eff_contracts
-                    local_calls.append((k, T, iv, eff_contracts))
 
-            puts = chain.puts
-            if not puts.empty:
-                atm_sub = puts[(puts["strike"] >= spot_price * 0.96) & (puts["strike"] <= spot_price * 1.04)]
-                valid_atm_ivs = [float(v) for v in atm_sub["impliedVolatility"].dropna() if 0.05 <= float(v) <= 2.5]
-                base_iv = float(np.median(valid_atm_ivs)) if valid_atm_ivs else 0.22
-
-                puts = puts[(puts["strike"] >= min_strike) & (puts["strike"] <= max_strike)]
-                for _, row in puts.iterrows():
-                    k = float(row["strike"])
-                    val_oi = row.get("openInterest")
-                    val_vol = row.get("volume")
-                    oi = int(val_oi) if (pd.notna(val_oi) and val_oi is not None and float(val_oi) > 0) else 0
-                    vol = int(val_vol) if (pd.notna(val_vol) and val_vol is not None and float(val_vol) > 0) else 0
-                    eff_contracts = oi if oi > 0 else vol
-                    if eff_contracts <= 0:
-                        continue
-                    val_iv = row.get("impliedVolatility")
-                    if pd.isna(val_iv) or val_iv is None:
+                    iv = row.get("impliedVolatility")
+                    if pd.isna(iv) or not 0.04 <= iv <= 2.5:
                         iv = base_iv
-                    else:
-                        iv = float(val_iv)
-                    if iv < 0.04 or iv > 2.5:
-                        iv = base_iv
-                    gamma = black_scholes_gamma(spot_price, k, T, iv, q=div_yield)
-                    put_dollar_gex = (spot_price ** 2) * gamma * eff_contracts * 0.01 * 100 / 1_000_000
-                    if k not in local_gex:
-                        local_gex[k] = {"call_gex": 0.0, "put_gex": 0.0, "call_oi": 0, "put_oi": 0}
-                    local_gex[k]["put_gex"] += put_dollar_gex
-                    local_gex[k]["put_oi"] += eff_contracts
-                    local_puts.append((k, T, iv, eff_contracts))
+                        estimated_iv_series += 1
+                    gamma = black_scholes_gamma(spot_price, strike, T, iv, q=div_yield)
+                    entry = local_gex.setdefault(strike, {})
+                    for key, value in (
+                        (f"{side}_gex", spot_price**2 * gamma * count * 0.01 * 100 / 1_000_000),
+                        (f"{side}_oi", oi),
+                        (f"{side}_volume_proxy", vol if not oi else 0),
+                    ):
+                        entry[key] = entry.get(key, 0) + value
+                    series[side].append((strike, T, iv, count))
 
-            exp_max_ts = None
-            if not calls.empty and "lastTradeDate" in calls.columns:
-                c_max = calls["lastTradeDate"].dropna().max()
-                if pd.notna(c_max):
-                    exp_max_ts = c_max
-            if not puts.empty and "lastTradeDate" in puts.columns:
-                p_max = puts["lastTradeDate"].dropna().max()
-                if pd.notna(p_max):
-                    exp_max_ts = max(exp_max_ts, p_max) if exp_max_ts is not None else p_max
+                if "lastTradeDate" in active:
+                    ts = active["lastTradeDate"].max()
+                    if pd.notna(ts):
+                        latest_trade_ts = max(latest_trade_ts, ts) if latest_trade_ts is not None else ts
 
-            return {"gex": local_gex, "calls": local_calls, "puts": local_puts, "max_trade_ts": exp_max_ts, "base_iv": base_iv}
+            if local_gex:
+                return local_gex, series, observed_atm_ivs, estimated_iv_series, latest_trade_ts
         except Exception:
-            return {"gex": {}, "calls": [], "puts": [], "max_trade_ts": None, "base_iv": None}
+            return None
 
-    with ThreadPoolExecutor(max_workers=min(5, len(valid_exps))) as executor:
-        results = list(executor.map(process_exp, valid_exps))
+    def collect_expirations(candidates):
+        with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as executor:
+            return [(exp, result) for (exp, _), result in zip(candidates, executor.map(process_exp, candidates)) if result]
 
-    exp_base_ivs = [res.get("base_iv") for res in results if res and res.get("base_iv")]
-    current_atm_iv_pct = float(np.median(exp_base_ivs) * 100.0) if exp_base_ivs else 20.0
-    iv_stats = compute_iv_rank_and_percentile(ticker_up, current_atm_iv_pct)
+    results = collect_expirations(valid_exps)
+    if not results:
+        # Try later cycles when the front cycles supplied no usable contracts.
+        fallback_exps = [
+            (exp, max((pd.Timestamp(exp) - today).days, 0))
+            for exp in expirations[len(valid_exps):len(valid_exps) + 8]
+        ]
+        if fallback_exps:
+            results = collect_expirations(fallback_exps)
+    if not results:
+        return {"error": f"No liquid gamma profile extracted for {ticker_up}"}
 
     all_calls = []
     all_puts = []
+    observed_atm_ivs = []
+    estimated_iv_series = 0
     latest_trade_ts = None
-    for res in results:
-        if not res:
-            continue
-        ts_cand = res.get("max_trade_ts")
-        if ts_cand is not None and pd.notna(ts_cand):
-            latest_trade_ts = max(latest_trade_ts, ts_cand) if latest_trade_ts is not None else ts_cand
-        for k, v in res.get("gex", {}).items():
-            if k not in strikes_gex:
-                strikes_gex[k] = {"call_gex": 0.0, "put_gex": 0.0, "call_oi": 0, "put_oi": 0}
-            strikes_gex[k]["call_gex"] += v["call_gex"]
-            strikes_gex[k]["put_gex"] += v["put_gex"]
-            strikes_gex[k]["call_oi"] += v["call_oi"]
-            strikes_gex[k]["put_oi"] += v["put_oi"]
-        all_calls.extend(res.get("calls", []))
-        all_puts.extend(res.get("puts", []))
+    for _, (gex, series, atm_ivs, estimated_count, trade_ts) in results:
+        if trade_ts is not None:
+            latest_trade_ts = max(latest_trade_ts, trade_ts) if latest_trade_ts is not None else trade_ts
+        for strike, values in gex.items():
+            entry = strikes_gex.setdefault(strike, {
+                "call_gex": 0.0, "put_gex": 0.0, "call_oi": 0, "put_oi": 0,
+                "call_volume_proxy": 0, "put_volume_proxy": 0,
+            })
+            for key, value in values.items():
+                entry[key] += value
+        all_calls.extend(series["call"])
+        all_puts.extend(series["put"])
+        observed_atm_ivs.extend(atm_ivs)
+        estimated_iv_series += estimated_count
 
-    # Fallback to liquid monthly/weekly cycles if front expirations have unfinalized overnight clearing
-    if not strikes_gex and expirations and len(expirations) > len(valid_exps):
-        fallback_exps = []
-        for e in expirations[len(valid_exps):min(len(expirations), len(valid_exps) + 8)]:
-            try:
-                dte = max((pd.Timestamp(e) - today).days, 0)
-                fallback_exps.append((e, dte))
-            except Exception:
-                continue
-        if fallback_exps:
-            with ThreadPoolExecutor(max_workers=min(5, len(fallback_exps))) as executor:
-                fb_results = list(executor.map(process_exp, fallback_exps))
-            for res in fb_results:
-                if not res:
-                    continue
-                ts_cand = res.get("max_trade_ts")
-                if ts_cand is not None and pd.notna(ts_cand):
-                    latest_trade_ts = max(latest_trade_ts, ts_cand) if latest_trade_ts is not None else ts_cand
-                for k, v in res.get("gex", {}).items():
-                    if k not in strikes_gex:
-                        strikes_gex[k] = {"call_gex": 0.0, "put_gex": 0.0, "call_oi": 0, "put_oi": 0}
-                    strikes_gex[k]["call_gex"] += v["call_gex"]
-                    strikes_gex[k]["put_gex"] += v["put_gex"]
-                    strikes_gex[k]["call_oi"] += v["call_oi"]
-                    strikes_gex[k]["put_oi"] += v["put_oi"]
-                all_calls.extend(res.get("calls", []))
-                all_puts.extend(res.get("puts", []))
-
-    if not strikes_gex:
-        return {"error": f"No liquid gamma profile extracted for {ticker_up}"}
+    current_atm_iv_pct = float(np.median(observed_atm_ivs) * 100) if observed_atm_ivs else None
+    iv_stats = compare_iv_to_realized_volatility(ticker_up, current_atm_iv_pct)
 
     sorted_strikes = sorted(strikes_gex.keys())
     abs_gamma_strike = max(sorted_strikes, key=lambda k: strikes_gex[k]["call_gex"] + strikes_gex[k]["put_gex"])
@@ -515,14 +476,14 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
         accum_shifts = {}
         try:
             from gamma_tracker import load_gamma_history
-            h = load_gamma_history(ticker_up)
+            h = [row for row in load_gamma_history(ticker_up) if row["source"] == "yfinance_options_chain"]
             if h and len(h) >= 2:
                 prev_s = h[-2].get("strikes", {})
                 curr_s = h[-1].get("strikes", {})
                 for k_cand in otm_target_cands:
-                    c_oi = curr_s.get(str(k_cand), {}).get("call_oi", 0) or curr_s.get(k_cand, {}).get("call_oi", 0)
-                    p_oi = prev_s.get(str(k_cand), {}).get("call_oi", 0) or prev_s.get(k_cand, {}).get("call_oi", 0)
-                    accum_shifts[k_cand] = max(c_oi - p_oi, 0)
+                    key = f"{k_cand:.2f}"
+                    if key in curr_s and key in prev_s:
+                        accum_shifts[k_cand] = max(curr_s[key]["call_oi"] - prev_s[key]["call_oi"], 0)
         except Exception:
             pass
 
@@ -612,15 +573,15 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
     if abs_net < neutral_threshold:
         gex_intensity = "Neutral / Low Conviction"
         regime_short = "Gamma Neutral"
-        regime = "Gamma Neutral (Dealers have minimal delta-hedging impact; directional trend & volume dominate)"
+        regime = "Estimated net gamma is near zero"
     elif abs_net < dominant_threshold:
         gex_intensity = "Moderate GEX"
         regime_short = "Long Gamma" if is_long_gamma else "Short Gamma"
-        regime = f"{'Long' if is_long_gamma else 'Short'} Gamma (Moderate dealer hedging influence)"
+        regime = f"Moderate {'positive' if is_long_gamma else 'negative'} estimated net gamma"
     else:
         gex_intensity = "Dominant / High Conviction"
         regime_short = "Deep Long Gamma" if is_long_gamma else "Deep Short Gamma"
-        regime = f"{'Long' if is_long_gamma else 'Short'} Gamma ({'Heavy Volatility Suppression & Pinning' if is_long_gamma else 'Aggressive Volatility Amplification & Cascades'})"
+        regime = f"Large {'positive' if is_long_gamma else 'negative'} estimated net gamma"
 
     cw_gex = strikes_gex[call_wall]["call_gex"]
     pw_gex = strikes_gex[put_wall]["put_gex"]
@@ -681,6 +642,8 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
             "net_gex": net_g,
             "call_oi": strikes_gex[k]["call_oi"],
             "put_oi": strikes_gex[k]["put_oi"],
+            "call_volume_proxy": strikes_gex[k]["call_volume_proxy"],
+            "put_volume_proxy": strikes_gex[k]["put_volume_proxy"],
             "is_relevant": is_rel,
             "structural_role": role
         })
@@ -709,6 +672,10 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
 
     profile = {
         "ticker": ticker_up,
+        "source": "yfinance_options_chain",
+        "sign_convention": "call_positive_put_negative",
+        "volume_fallback_contracts": sum(row["call_volume_proxy"] + row["put_volume_proxy"] for row in strikes_list),
+        "estimated_iv_series": estimated_iv_series,
         "date": market_session_date,
         "spot_price": round(spot_price, 2),
         "call_wall": round(call_wall, 2),
@@ -734,12 +701,7 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
         "put_wall_concentration_pct": pw_conc,
         "regime": regime,
         "regime_short": regime_short,
-        "current_iv": iv_stats.get("current_iv"),
-        "iv_rank": iv_stats.get("iv_rank"),
-        "iv_percentile": iv_stats.get("iv_percentile"),
-        "iv_52w_low": iv_stats.get("iv_52w_low"),
-        "iv_52w_high": iv_stats.get("iv_52w_high"),
-        "vol_regime": iv_stats.get("vol_regime"),
+        **iv_stats,
         "elapsed_seconds": elapsed,
         "loaded_at_timestamp": now_ts,
         "loaded_at_str": loaded_at_str,
@@ -747,7 +709,7 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
         "market_trade_time": market_trade_str,
         "market_session_code": session_code,
         "market_session_label": session_label,
-        "expirations_scanned": [e[0] for e in valid_exps],
+        "expirations_scanned": [exp for exp, _ in results],
         "strikes_count": len(sorted_strikes),
         "relevant_strikes_count": sum(1 for s in strikes_list if s["is_relevant"]),
         "strikes": strikes_list,
@@ -758,12 +720,6 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
         "timestamp": now_ts,
         "data": profile
     }
-
-    try:
-        from gamma_tracker import record_gamma_snapshot
-        record_gamma_snapshot(ticker_up, profile)
-    except Exception:
-        pass
 
     return profile
 
@@ -985,17 +941,15 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                     
                 call_b = float(atm_call.bid) if pd.notnull(atm_call.bid) and atm_call.bid > 0 else 0.0
                 call_a = float(atm_call.ask) if pd.notnull(atm_call.ask) and atm_call.ask > 0 else 0.0
-                # Sanitize crossed after-hours quotes from yfinance (where stale bid > ask)
-                if call_a > 0 and call_b > call_a:
-                    call_b, call_a = call_a, call_b
-                call_mid = round((call_b + call_a) / 2.0, 2)
-                call_spread_pct = round(((call_a - call_b) / max(call_mid, 0.05)) * 100.0, 1) if call_a >= call_b else 0.0
-                
+                valid_call_quote = np.isfinite(call_a) and np.isfinite(call_b) and 0 < call_b <= call_a
+                call_mid = round((call_b + call_a) / 2.0, 2) if valid_call_quote else None
+                call_spread_pct = round(((call_a - call_b) / max(call_mid, 0.05)) * 100.0, 1) if valid_call_quote else None
+
                 q_div = get_dividend_yield(ticker_symbol)
-                call_bid_iv = round(implied_vol_solver(call_b, spot_price, atm_call.strike, t_years, q=q_div, is_call=True) * 100.0, 2) if call_b > 0 else raw_atm_iv
-                call_ask_iv = round(implied_vol_solver(call_a, spot_price, atm_call.strike, t_years, q=q_div, is_call=True) * 100.0, 2) if call_a > 0 else raw_atm_iv
-                if call_bid_iv > call_ask_iv:
-                    call_bid_iv, call_ask_iv = call_ask_iv, call_bid_iv
+                call_bid_iv = call_ask_iv = None
+                if valid_call_quote:
+                    call_bid_iv = implied_vol_solver(call_b, spot_price, atm_call.strike, t_years, q=q_div, strict=True)
+                    call_ask_iv = implied_vol_solver(call_a, spot_price, atm_call.strike, t_years, q=q_div, strict=True)
                 call_theta = round(black_scholes_theta(spot_price, atm_call.strike, t_years, raw_atm_iv / 100.0, q=q_div, is_call=True), 2)
 
                 return {
@@ -1018,12 +972,12 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                     'Event_Tag': event_tag,
                     'Status': status,
                     'Is_Cheap': is_cheap,
-                    'Call_Bid': call_b,
-                    'Call_Ask': call_a,
+                    'Call_Bid': call_b if np.isfinite(call_b) else None,
+                    'Call_Ask': call_a if np.isfinite(call_a) else None,
                     'Call_Mid': call_mid,
                     'Call_Spread_Pct': call_spread_pct,
-                    'Call_Bid_IV': call_bid_iv,
-                    'Call_Ask_IV': call_ask_iv,
+                    'Call_Bid_IV': call_bid_iv * 100 if call_bid_iv is not None else None,
+                    'Call_Ask_IV': call_ask_iv * 100 if call_ask_iv is not None else None,
                     'Call_Theta': call_theta,
                     'Put_Bid': atm_put.bid,
                     'Put_Ask': atm_put.ask,

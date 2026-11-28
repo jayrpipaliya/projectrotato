@@ -1,33 +1,83 @@
-import sys
-from data_manager import update_all_tickers, generate_synthetic_ratios, MAG_7, INDEXES, SECTORS
+"""Controlled publishing jobs for the dashboard and local command-line runner."""
+
+import json
+import os
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import data_manager
+import durable_storage
+from market_publication import restore_market
+
+
+@contextmanager
+def refresh_lock(name):
+    runtime = Path(data_manager.PROCESSED_DIR)
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / f"{name}.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("A refresh is already running.") from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("A refresh is already running.") from exc
+        yield
+
+
+def refresh_dashboard(tickers=None):
+    from gamma_tracker import record_gamma_snapshot
+    from options_engine import compute_gamma_exposure_profile
+
+    with refresh_lock("market-refresh"):
+        restore_market(Path(data_manager.PROCESSED_DIR), force=True)
+        rows = data_manager.sync_tickers_batch(tickers)
+        published = [row for row in rows if row.get("status") == "updated"]
+        gamma_saved = []
+        warnings = [f"{row.get('ticker', 'Refresh')}: {row['error']}" for row in rows if "error" in row]
+        for ticker in ("SPY", "QQQ", "IWM"):
+            try:
+                profile = compute_gamma_exposure_profile(ticker, force_refresh=True)
+                if record_gamma_snapshot(ticker, profile):
+                    gamma_saved.append(ticker)
+                else:
+                    warnings.append(f"{ticker}: gamma snapshot unavailable or persistence failed")
+            except Exception:
+                warnings.append(f"{ticker}: gamma capture failed")
+        return {
+            "message": f"Published {len(published)} validated price histories and saved {len(gamma_saved)} gamma snapshots.",
+            "updated_count": len(published),
+            "last_date": max((row["last_date"] for row in published), default=None),
+            "gamma_saved": gamma_saved,
+            "warnings": warnings,
+        }
+
+
+def refresh_opportunities():
+    from opportunities_engine import OPPORTUNITIES_FILE, scan_volatility_opportunities
+
+    with refresh_lock("opportunities-refresh"):
+        started = int(time.time())
+        result = scan_volatility_opportunities(save=False)
+        if result.get("scan_timestamp", 0) < started:
+            raise OSError("No new opportunities scan was available")
+        content = json.dumps(result, allow_nan=False).encode("utf-8")
+        if durable_storage.get_blob_token() and not durable_storage.blob_put("opportunities.json", content, "application/json"):
+            raise OSError("Could not publish opportunities scan")
+        durable_storage.write_atomic(OPPORTUNITIES_FILE, content)
+        return {"message": "Opportunities scan finished.", "as_of": result.get("scan_date")}
+
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
-    print("=" * 60)
-    print("Starting Daily yfinance Market Update...")
-    print("=" * 60)
+    from dotenv import load_dotenv
 
-    def progress(curr, total, ticker, res):
-        print(f"[{curr}/{total}] {ticker:<6} -> {res.get('status')} (Added: {res.get('added_rows', 0)} rows, Last Date: {res.get('last_date', 'N/A')})")
-
-    # Update Mag 7, Indexes, Sectors, and all other available CSVs
-    results = update_all_tickers(progress_callback=progress)
-
-    print("\n" + "=" * 60)
-    updated = sum(1 for r in results if r.get("status") in ["updated", "created"])
-    print(f"Daily Update Complete! {updated}/{len(results)} tickers updated.")
-    print("=" * 60)
-
-    print("\nRecording Gamma Exposure (GEX) Snapshots (7-Day Rolling Retention)...")
-    try:
-        from options_engine import compute_gamma_exposure_profile
-        for b_sym in ["SPY", "QQQ", "IWM"]:
-            try:
-                prof = compute_gamma_exposure_profile(b_sym, force_refresh=True)
-                if prof and "error" not in prof:
-                    print(f"  [GEX Snapshot] {b_sym:<5} -> Spot ${prof.get('spot_price', 0):.2f} | Call Wall ${prof.get('call_wall', 0):.2f} | Put Wall ${prof.get('put_wall', 0):.2f} | Net GEX {prof.get('total_net_gex_billions', 0):+.2f}B ({prof.get('regime_short')})")
-            except Exception as e:
-                print(f"  [GEX Snapshot] {b_sym:<5} -> Error: {e}")
-    except Exception as e:
-        print(f"  [GEX Snapshot] Error loading options engine: {e}")
-    print("=" * 60)
+    load_dotenv()
+    data_manager.PROCESSED_DIR = str(Path(__file__).resolve().parent / ".runtime")
+    print(json.dumps(refresh_dashboard(), indent=2))

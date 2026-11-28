@@ -298,7 +298,7 @@ def analyze_market_narrative() -> dict:
         )
         risk_level = "Selective (Play Commodities/Energy, Avoid Long-Duration Tech)"
     # Check for Capitulation Dip
-    elif all(sec.get("pct_5d", 0) < -3.0 for sec in sector_results.values() if isinstance(sec, dict)):
+    elif sector_results and len(sector_results) == len(SECTORS) and all(sec.get("pct_5d", 0) < -3.0 for sec in sector_results.values()):
         narrative_title = "Indiscriminate Washout / Liquidation Dip"
         narrative_detail = (
             "Broad-based selling across all sectors regardless of fundamentals. Historically represents high-probability bounce entry."

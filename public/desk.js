@@ -79,6 +79,11 @@ const breadthPairs = [
 function overviewSection(title, subtitle, markup, type) {
   return '<section class="overview-section in"><header class="overview-heading"><h2>'+title+'</h2><span>'+subtitle+'</span></header><div class="'+type+'">'+markup+'</div></section>';
 }
+function freshnessLabel(meta, fallbackDate) {
+  const status={current:'Current',saved:'Saved',stale:'Stale',estimated:'Estimate',unavailable:'Unavailable'}[meta?.status]||'Saved';
+  const timestamp=meta?.as_of||meta?.fetched_at||fallbackDate;
+  return status+(timestamp?' · '+timestamp.slice(0,10):'');
+}
 function overviewQuote([ticker,name,description], group) {
   const m = data.overview.assets[ticker];
   if (!m) return '<article class="card"><h3>'+ticker+'</h3><p>Snapshot unavailable</p></article>';
@@ -88,7 +93,7 @@ function overviewQuote([ticker,name,description], group) {
   return '<article class="overview-flip"><div class="overview-flip-inner">'
     +'<button class="card overview-quote overview-front" data-flip="open" aria-controls="'+id+'" aria-expanded="false" aria-label="'+ticker+' '+money(m.close)+', '+signed(m.day)+' today. Show details">'
     +'<span class="overview-quote-head"><b>'+ticker+'</b><span class="overview-num '+tone(m.day)+'">'+signed(m.day)+'</span></span>'
-    +'<span class="overview-name">'+name+'</span><span class="overview-price"><strong class="overview-num">'+money(m.close)+'</strong>'+spark(remoteSparks[ticker]?.map(close=>[null,null,null,null,close])||data.prices[ticker].slice(-6),m.week)+'</span></button>'
+    +'<span class="overview-name" title="'+safe(m.freshness?.source||'bundled_snapshot')+'">'+name+' · '+safe(freshnessLabel(m.freshness,data.prices[ticker].at(-1)?.[0]))+'</span><span class="overview-price"><strong class="overview-num">'+money(m.close)+'</strong>'+spark(remoteSparks[ticker]?.map(close=>[null,null,null,null,close])||data.prices[ticker].slice(-6),m.week)+'</span></button>'
     +'<div class="card overview-quote overview-back" id="'+id+'" inert><div class="overview-quote-head"><b>'+ticker+'</b><button class="flip-close" data-flip="close" aria-label="Close '+ticker+' details">↶</button></div>'
     +'<div class="overview-metrics">'+footer+'</div>'
     +(group==='mega'?'<div class="overview-signal">'+safe(m.status)+'</div>':'<div class="overview-description">'+description+'</div>')
@@ -98,7 +103,7 @@ function breadthCard([pair,title,subtitle]) {
   const m = data.overview.ratios[pair];
   if (!m) return card(pair,title,'<p>Ratio snapshot unavailable</p>');
   const meter = Number.isFinite(m.z) ? '<div class="breadth-scale"><div class="breadth-track"><span style="--position:'+Math.max(1,Math.min(99,(m.z+3)/6*100))+'%"></span></div><div><span>−3σ</span><span>0σ</span><span>+3σ</span></div></div>' : '';
-  return card(pair,title,'<p>'+subtitle+'</p><div class="breadth-value"><strong class="overview-num">'+m.close.toFixed(2)+'</strong><span class="overview-num amber">'+signed(m.z,'σ')+'</span></div>'
+  return card(pair,title,'<p>'+subtitle+' · '+safe(freshnessLabel(m.freshness))+'</p><div class="breadth-value"><strong class="overview-num">'+m.close.toFixed(2)+'</strong><span class="overview-num amber">'+signed(m.z,'σ')+'</span></div>'
     +meter+'<div class="breadth-status"><strong>'+safe(m.state)+'</strong><span class="overview-num '+tone(m.week)+'">5D '+signed(m.week)+'</span></div><p>'+safe(m.action)+'</p>');
 }
 function marketOverview() {
@@ -186,6 +191,22 @@ const gammaLevels = g => [
   ['Put wall',g.put_wall,'var(--red)'],
   ['Zero gamma',g.zero_gamma_level,'var(--amber)']
 ];
+function gammaSource(g) {
+  if(g.source) return g.source;
+  return Object.hasOwn(g,'timestamp')&&!Object.hasOwn(g,'current_iv')&&!Object.hasOwn(g,'iv_percentile')
+    ? 'simulated_ohlcv' : 'legacy_unverified';
+}
+function gammaSourceLabel(g) {
+  const source=gammaSource(g);
+  if(source==='simulated_ohlcv') return 'Simulated from price history';
+  if(source==='yfinance_options_chain') return g.volume_fallback_contracts>0
+    ? 'Yahoo Finance options chain · includes volume proxy' : 'Yahoo Finance options chain';
+  return 'Legacy snapshot · source unverified';
+}
+function gammaContractLabel(g) {
+  const source=gammaSource(g);
+  return source==='yfinance_options_chain'?'Open interest':source==='simulated_ohlcv'?'Simulated contracts':'Saved contracts';
+}
 function savedStrikes(g) {
   return Object.entries(g?.strikes || {}).map(([key, row]) => ({...row, strike:Number(key)}))
     .filter(row => Number.isFinite(row.strike)).sort((a,b)=>a.strike-b.strike);
@@ -194,12 +215,13 @@ function gammaFilters(g) {
   const symbols = [...new Set([state.symbol,...Object.keys(data.gamma).filter(key=>data.gamma[key].length).sort()])];
   const tickerOptions = symbols.map(t=>'<option '+(t===state.symbol?'selected ':'')+'value="'+t+'">'+t+'</option>').join('');
   const latestOption=currentGamma.has(state.symbol)?'<option value="live" '+(state.gammaDate==='live'?'selected':'')+'>Latest calculation</option>':'';
-  const sessions = latestOption+[...gammaRows()].reverse().map(row=>'<option '+(row.date===state.gammaDate||(!state.gammaDate&&row.date===g?.date)?'selected ':'')+'value="'+safe(row.date)+'">'+safe(row.date)+'</option>').join('');
+  const sessions = latestOption+[...gammaRows()].reverse().map(row=>'<option '+(row.date===state.gammaDate||(!state.gammaDate&&row.date===g?.date)?'selected ':'')+'value="'+safe(row.date)+'">'+safe(row.date)+' · '+safe(gammaSourceLabel(row))+'</option>').join('');
   return '<div class="vol-toolbar controls gamma-filters"><label>Underlying <select id="gamma-symbol">'+tickerOptions+'</select></label><label>Session <select id="session" '+(sessions?'':'disabled')+'>'+(sessions||'<option>Unavailable</option>')+'</select></label><button id="gamma-recalculate">Recalculate GEX</button></div>';
 }
 function gammaSummary(g) {
   const history = gammaRows();
-  const prev = history.filter(row=>row.date<g.date).at(-1);
+  const previous = history.filter(row=>row.date<g.date).at(-1);
+  const prev = previous&&gammaSource(g)==='yfinance_options_chain'&&gammaSource(previous)===gammaSource(g)?previous:null;
   const keys = ['spot_price','call_wall','put_wall','zero_gamma_level'];
   const levels = gammaLevels(g).map(([label,value,color],i)=>{
     const distance = i ? signed(gammaDistance(value,g.spot_price)) : '';
@@ -208,7 +230,7 @@ function gammaSummary(g) {
       +(prev?'<small>Prev. '+money(prev[keys[i]])+'</small>':'')+'</div>';
   });
   const net = g.total_net_gex_billions;
-  levels.push('<div class="gamma-kpi"><small>Net dealer GEX</small><strong class="'+tone(net)+'">'+gammaMoney(net,'B')+'</strong><small>'+safe(g.regime_short)+'</small>'
+  levels.push('<div class="gamma-kpi"><small>Estimated net GEX</small><strong class="'+tone(net)+'">'+gammaMoney(net,'B')+'</strong><small>'+safe(g.regime_short)+'</small>'
     +(prev?'<small>Session change '+gammaMoney(net-prev.total_net_gex_billions,'B')+'</small>':'')+'</div>');
   return '<section class="gamma-kpis in" aria-label="Key gamma levels">'+levels.join('')+'</section>';
 }
@@ -264,32 +286,33 @@ function volBaseline(snapshot) {
   const eligible=!!snapshot||sameSession;
   return {clean,annual,implied,ivStats,spread:eligible?implied-clean:NaN,ratio:eligible&&clean>0?implied/clean:NaN};
 }
-function ivRegime(stats) {
-  const n=stats.iv_percentile;
+function ivRegime(n) {
   const regimes={
-    cherry:['Elevated Premium (Top 20% Vol)','high'],
-    amber:['Above Average Vol','above'],
-    mint:['Deep Cheap Vol (Bottom 20%)','low'],
-    sky:['Below Average Vol','below'],
-    slate:['Neutral Volatility','neutral']
+    cherry:['IV above most realized-vol observations','high'],
+    amber:['IV above the realized-vol median','above'],
+    mint:['IV below most realized-vol observations','low'],
+    sky:['IV below the realized-vol median','below'],
+    slate:['IV near the realized-vol median','neutral']
   };
-  const style=Object.hasOwn(regimes,stats.style)?stats.style:
-    !Number.isFinite(n)?'':n>=80?'cherry':n>=60?'amber':n<=20?'mint':n<=40?'sky':'slate';
-  const [label,tone]=regimes[style]||['IV regime unavailable','neutral'];
-  return {label:stats.vol_regime||label,tone};
+  const style=!Number.isFinite(n)?'':n>=80?'cherry':n>=60?'amber':n<=20?'mint':n<=40?'sky':'slate';
+  const [label,tone]=regimes[style]||['IV comparison unavailable','neutral'];
+  return {label,tone};
 }
 function volKpis(snapshot, baseline) {
   const {clean,implied,ivStats,spread,ratio}=baseline;
-  const regime=ivRegime(ivStats);
-  const range=Number.isFinite(ivStats.iv_52w_low)&&Number.isFinite(ivStats.iv_52w_high)
-    ?'52W '+pct(ivStats.iv_52w_low)+' – '+pct(ivStats.iv_52w_high):'52W IV range unavailable';
+  const percentile=ivStats.iv_vs_rv_percentile??ivStats.iv_percentile;
+  const position=ivStats.iv_vs_rv_range_position??ivStats.iv_rank;
+  const regime=ivRegime(percentile);
+  const low=ivStats.rv_lookback_low??ivStats.iv_52w_low, high=ivStats.rv_lookback_high??ivStats.iv_52w_high;
+  const range=Number.isFinite(low)&&Number.isFinite(high)?'Historical RV range '+pct(low)+' – '+pct(high):'';
+  const sample=Number.isFinite(ivStats.rv_sample_count)?' · '+ivStats.rv_sample_count+' observations':' · up to 252 observations';
   const term=snapshot?.term_regime;
   const termTone=term?.style==='mint'?'low':term?.style==='cherry'?'high':'neutral';
   const tile=(label,value,detail,tone='neutral')=>'<div class="gamma-kpi vol-kpi" data-regime="'+tone+'"><small>'+label+'</small><div class="vol-kpi-value">'+value+'</div><div class="vol-kpi-details">'+detail+'</div></div>';
   const tiles=[
     tile('Spot price','<strong>'+money(snapshot?.spot_price??priceRows().at(-1)[4])+'</strong>','<small>'+state.symbol+' · '+(snapshot?'Options response':'Saved close')+'</small>'),
-    tile('1-year IV percentile','<strong class="vol-regime-text">'+pct(ivStats.iv_percentile)+'</strong><small>IV rank '+(Number.isFinite(ivStats.iv_rank)?ivStats.iv_rank.toFixed(0)+' / 100':'—')+'</small>',
-      '<span class="vol-regime-pill">'+safe(regime.label)+'</span><small>'+range+'</small>',regime.tone),
+    tile('IV vs. historical RV percentile','<strong class="vol-regime-text">'+pct(percentile)+'</strong><small>Position in RV range '+(Number.isFinite(position)?position.toFixed(0)+' / 100':'—')+'</small>',
+      '<span class="vol-regime-pill">'+safe(regime.label)+'</span><small>21-session realized vol'+sample+'</small>'+(range?'<small>'+range+'</small>':''),regime.tone),
     tile(snapshot?'Front ATM IV':'Saved implied volatility','<strong>'+pct(implied)+'</strong>','<small>'+(snapshot?'Expiry '+snapshot.chains[0].Expiration:latest()?.date||'No IV snapshot')+'</small>'),
     tile('30D clean HV &amp; VRP','<strong>'+pct(clean)+'</strong><small class="'+(Number.isFinite(spread)?tone(spread):'')+'">'+(Number.isFinite(spread)?signed(spread,' pp')+' VRP':'VRP unavailable')+'</small>',
       '<small>IV / clean HV '+formatFactor(ratio)+'</small>'),
@@ -461,39 +484,65 @@ function termMatrix(snapshot) {
   const filters=['High OI benchmarks','All expirations'].map(v=>'<button data-vol-filter="'+v+'" aria-pressed="'+(volSelection.filter===v)+'">'+v+'</button>').join('');
   return card('Expiry comparison','Multi-Expiry Contract Matrix','<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Expiration comparison"><table class="gamma-table vol-matrix"><thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>',filters);
 }
-function forwardMetrics(front,back) {
-  const fwd=(iv1,iv2)=>{
-    if(!Number.isFinite(iv1)||!Number.isFinite(iv2)||iv1<=0||iv2<=0||back.DTE<=front.DTE) return NaN;
-    const variance=(iv2**2*back.DTE-iv1**2*front.DTE)/(back.DTE-front.DTE);
-    return variance>0?Math.sqrt(variance):NaN;
-  };
-  return {
-    mid:fwd(front.ATM_IV,back.ATM_IV),
-    executable:fwd(front.Call_Bid_IV,back.Call_Ask_IV),
-    debit:front.Call_Bid>0&&back.Call_Ask>0?back.Call_Ask-front.Call_Bid:NaN,
-    theta:Number.isFinite(front.Call_Theta)&&Number.isFinite(back.Call_Theta)?Math.abs(front.Call_Theta)-Math.abs(back.Call_Theta):NaN
-  };
-}
-function forwardDesk(snapshot, baseline) {
-  const title='Forward Volatility &amp; Relative Value';
-  if(!snapshot||snapshot.chains.length<2) return card('Execution',''+title,volUnavailable('Requires two expiration chains with executable call bid and ask marks.'));
-  const rows=snapshot.chains, prime=(Array.isArray(snapshot.rv_opportunities)?snapshot.rv_opportunities:[]).filter(p=>p?.is_prime&&rows.some(r=>r.Expiration===p.front_exp)&&rows.some(r=>r.Expiration===p.back_exp));
+function selectedForwardPair(snapshot) {
+  if(!snapshot||snapshot.chains.length<2) return {};
+  const rows=snapshot.chains;
+  const prime=(snapshot.rv_opportunities||[]).filter(p=>p.is_prime&&p.marks?.mid_status==='ok'&&p.marks.quote_status==='ok'&&rows.some(r=>r.Expiration===p.front_exp)&&rows.some(r=>r.Expiration===p.back_exp));
   const front=rows.slice(0,-1).find(r=>r.Expiration===volSelection.front)||rows.find(r=>r.Expiration===prime[0]?.front_exp)||rows[0];
   const later=rows.filter(r=>r.DTE>front.DTE);
   const back=later.find(r=>r.Expiration===volSelection.back)||later.find(r=>r.Expiration===prime[0]?.back_exp)||later[0];
   const validFront=rows.filter(r=>r.DTE<rows.at(-1).DTE);
-  if(!back) return card('Execution',title,volUnavailable('Two distinct days-to-expiration values are required.'));
-  const {mid,executable,debit,theta}=forwardMetrics(front,back);
-  const metrics=[['Net debit',money(debit)],['Executable forward IV',pct(executable)],['Mid forward IV',pct(mid)],['vs. clean HV',signed(executable-baseline.clean,' pp')],['vs. 1Y normal HV',signed(executable-baseline.annual,' pp')],['Daily theta per share',signed(theta,'')]];
+  return {front,back,validFront,later,prime};
+}
+async function loadForwardPair() {
+  const symbol=state.symbol, snapshot=optionSnapshots.get(symbol);
+  const {front,back}=selectedForwardPair(snapshot);
+  if(!front||!back||!snapshot.forward_snapshot) return;
+  const key=front.Expiration+'/'+back.Expiration;
+  if(snapshot.forwardPairs.has(key)) return;
+  snapshot.forwardPairs.set(key,{loading:true});
+  try {
+    const pair=await readBackend('options/'+symbol+'/forward',{
+      body:{snapshot:snapshot.forward_snapshot,front:front.Expiration,back:back.Expiration}
+    });
+    snapshot.forwardPairs.set(key,pair);
+  } catch(error) {
+    snapshot.forwardPairs.set(key,{error:error.message});
+  }
+  if(route()==='volatility'&&state.symbol===symbol&&optionSnapshots.get(symbol)===snapshot){
+    const selected=selectedForwardPair(snapshot);
+    if(selected.front?.Expiration+'/'+selected.back?.Expiration===key) render();
+  }
+}
+function forwardDesk(snapshot, baseline) {
+  const title='Forward Volatility &amp; Relative Value';
+  const {front,back,validFront,later,prime}=selectedForwardPair(snapshot);
+  if(!back) return card('Expiry comparison',title,volUnavailable('Two distinct days-to-expiration values are required.'));
+  const pair=snapshot.forwardPairs?.get(front.Expiration+'/'+back.Expiration);
+  const {mid_iv:mid,quote_iv:quote,net_debit:debit,net_theta:theta}=pair||{};
+  const metrics=[['Quoted net debit',money(debit)],['Bid/ask forward IV estimate',pct(quote)],['Mid forward IV',pct(mid)],['vs. clean HV',Number.isFinite(quote)?signed(quote-baseline.clean,' pp'):'—'],['vs. 1Y normal HV',Number.isFinite(quote)?signed(quote-baseline.annual,' pp'):'—'],['Daily theta per share',signed(theta,'')]];
+  const statusText={
+    nonpositive_variance:'Nonpositive forward variance',
+    missing_quotes:'Missing or crossed call quotes',
+    missing_iv:'A required IV mark is unavailable',
+    invalid_tenor:'Requires distinct expiry dates'
+  };
+  const notices=pair&&!pair.loading&&!pair.error?[[pair.mid_status,'Mid'],[pair.quote_status,'Bid/ask']]
+    .filter(([status])=>status!=='ok').map(([status,label])=>label+' · '+(statusText[status]||'Estimate unavailable'))
+    :[pair?.error||(snapshot.forward_snapshot?'Loading forward IV estimates…':'Forward IV estimates are unavailable.')];
+  if(front.ATM_Strike!==back.ATM_Strike) notices.push('The legs use different strikes.');
   const picks=prime.slice(0,5).map(p=>'<button data-vol-pair="'+p.front_exp+'/'+p.back_exp+'">'+p.front_exp+' → '+p.back_exp+'</button>').join('');
   const legs=stat('Sell '+front.Expiration,money(front.Call_Bid)+' bid · '+money(front.ATM_Strike)+' strike')+stat('Buy '+back.Expiration,money(back.Call_Ask)+' ask · '+money(back.ATM_Strike)+' strike');
-  return card('Execution',title,(picks?'<div class="controls vol-pairs">'+picks+'</div>':'')+legs+'<div class="vol-metrics">'+metrics.map(([k,v])=>'<span>'+k+' <strong>'+v+'</strong></span>').join('')+'</div>',
+  return card('Expiry comparison',title,(picks?'<div class="controls vol-pairs">'+picks+'</div>':'')+legs+'<div class="vol-metrics">'+metrics.map(([k,v])=>'<span>'+k+' <strong>'+v+'</strong></span>').join('')+'</div>'
+    +(notices.length?'<p class="vol-source-note">'+notices.map(safe).join(' · ')+'</p>':''),
     expirySelect(validFront,'vol-front','Short leg',front.Expiration)+expirySelect(later,'vol-back','Long leg',back.Expiration));
 }
 function volatilityPage(date) {
   const snapshot=optionSnapshots.get(state.symbol), baseline=volBaseline(snapshot);
   const header=hero(state.symbol+' / Options','Volatility Pricing','Compare implied volatility across strikes and expirations.',date,true);
-  const fallback=snapshot?'':'<p class="vol-source-note">Expiration analytics load from the original dashboard API. Saved IV and realized volatility remain available while it is offline.</p>';
+  const fallback=snapshot
+    ?'<p class="vol-source-note" title="Options response retrieval time">'+safe(freshnessLabel(snapshot.freshness))+(snapshot.freshness?.fetched_at?' · '+safe(new Date(snapshot.freshness.fetched_at).toLocaleTimeString()):'')+'</p>'
+    :'<p class="vol-source-note">Expiration analytics load from the original dashboard API. Saved IV and realized volatility remain available while it is offline.</p>';
   return header+volControls()+fallback+volKpis(snapshot,baseline)+'<div class="vol-panels">'
     +termStructure(snapshot,baseline)+smileCard(snapshot)+termMatrix(snapshot)+forwardDesk(snapshot,baseline)
     +'<div class="grid vol-realized">'+volChart()+'<div class="stack in">'+volStats(true)+'</div></div></div>';
@@ -509,27 +558,31 @@ function bindVolatility() {
 
 function opportunitiesPage() {
   const payload = remoteOpportunities || data.opportunities;
+  const description='Compare implied volatility across expirations with recent and historical realized volatility.';
   if (!payload || !Array.isArray(payload.opportunities)) {
-    const isFailed = backendRequests.get('opportunities') === 'failed';
+    const isFailed = backendRequests.get('opportunities')?.status === 'failed';
     if (isFailed) {
-      return hero('Volatility Mispricings', 'Opportunities Desk.', 'Identify institutional contracts where implied volatility (IV) is deeply discounted vs historical realized volatility ($IV < HV$ and low IV percentile) across 3-Month, 6-Month, and LEAP horizons.', 'Error', true)
+      return hero('Relative Volatility', 'Opportunities Desk.', description, 'Error', true)
         + '<div class="flow-panels in">'
         + card('System Notice', 'Opportunities Unavailable', '<div class="empty" style="text-align:center;padding:24px;">Failed to load opportunities from the quantitative engine.<br><br><button id="opps-retry" type="button" class="action-btn" style="padding:6px 16px;font-size:13px;cursor:pointer;">Retry Connection</button></div>')
         + '</div>';
     }
-    return hero('Volatility Mispricings', 'Opportunities Desk.', 'Scanning universe for long-dated implied volatility discounts (IV < HV and low IV percentile)...', 'Live Scan', true)
+    return hero('Relative Volatility', 'Opportunities Desk.', description, 'Live Scan', true)
       + '<div class="flow-panels in">' + card('Scanning', 'Opportunities Loading', '<div class="empty">Loading opportunities from quantitative engine…</div>') + '</div>';
   }
 
   const opps = payload.opportunities;
+  const frontPercentile = o => o.front_iv_vs_rv_percentile ?? o.front_iv_percentile ?? o.iv_percentile;
+  const contractPercentile = o => Object.hasOwn(o,'contract_iv_vs_rv_percentile')
+    ? o.contract_iv_vs_rv_percentile : o.contract_iv_percentile ?? o.iv_percentile;
   const filtered = opps.filter(o => {
     if (oppsSelection.horizon !== 'All' && o.horizon_code !== oppsSelection.horizon) return false;
     if (oppsSelection.ticker !== 'All' && o.ticker !== oppsSelection.ticker) return false;
     if (oppsSelection.regime === 'discount' && o.ratio_clean >= 1.0) return false;
     if (oppsSelection.regime === 'inversion' && (o.term_spread == null || o.term_spread >= -1.0)) return false;
-    const cIvp = o.contract_iv_percentile != null ? o.contract_iv_percentile : o.iv_percentile;
-    if (oppsSelection.regime === 'low_vol' && cIvp > 50.0 && o.iv_percentile > 50.0) return false;
-    if (oppsSelection.regime === 'double' && (o.ratio_clean >= 1.0 || (cIvp > 50.0 && o.iv_percentile > 50.0))) return false;
+    const belowMedian = [contractPercentile(o),frontPercentile(o)].some(n=>Number.isFinite(n)&&n<=50);
+    if (oppsSelection.regime === 'low_vol' && !belowMedian) return false;
+    if (oppsSelection.regime === 'double' && (o.ratio_clean >= 1.0 || !belowMedian)) return false;
     return true;
   });
 
@@ -539,8 +592,8 @@ function opportunitiesPage() {
     filtered.sort((a,b) => (a.term_spread != null ? a.term_spread : 0) - (b.term_spread != null ? b.term_spread : 0) || a.ratio_clean - b.ratio_clean);
   } else if (oppsSelection.sort === 'percentile') {
     filtered.sort((a,b) => {
-      const aIvp = a.contract_iv_percentile != null ? a.contract_iv_percentile : a.iv_percentile;
-      const bIvp = b.contract_iv_percentile != null ? b.contract_iv_percentile : b.iv_percentile;
+      const aIvp = contractPercentile(a) ?? Infinity;
+      const bIvp = contractPercentile(b) ?? Infinity;
       return aIvp - bIvp || a.ratio_clean - b.ratio_clean;
     });
   } else if (oppsSelection.sort === 'liquidity') {
@@ -580,7 +633,7 @@ function opportunitiesPage() {
       'data-opp-target="regime" data-regime="inversion"'),
     tile('Peak IV Crush Target', 
       crush && crush.ticker ? '<strong>'+crush.ticker+' Front Cycle ('+crush.front_dte+'d)</strong>' : '—', 
-      crush && crush.ticker ? '<span class="vol-regime-pill" style="color:var(--amber)">'+crush.front_iv+'% IV ('+Math.round(crush.front_iv_percentile)+'th IVP)</span><small>Term Spread '+signed(crush.term_spread,' pp')+' vs back month</small>' : 'None', 
+      crush && crush.ticker ? '<span class="vol-regime-pill" style="color:var(--amber)">'+pct(crush.front_iv)+' front IV</span><small>IV vs. RV percentile '+pct(frontPercentile(crush))+' · Term spread '+signed(crush.term_spread,' pp')+'</small>' : 'None',
       'high',
       crush && crush.ticker ? 'data-opp-target="contract" data-ticker="'+crush.ticker+'" data-exp="'+(crush.back_exp||'')+'"' : '')
   ];
@@ -593,7 +646,7 @@ function opportunitiesPage() {
     ['All', 'All Opportunities'],
     ['discount', 'Relative Discounts (IV < HV)'],
     ['inversion', 'Inverted (Back IV < Front IV)'],
-    ['low_vol', 'Low Vol (IVP ≤ 50%)'],
+    ['low_vol', 'IV at or below the RV median'],
     ['double', 'Double Edge Prime']
   ];
 
@@ -615,7 +668,7 @@ function opportunitiesPage() {
   const sortSelect = '<label>Sort by <select id="opp-sort">'
     + '<option value="discount" '+(oppsSelection.sort==='discount'?'selected':'')+'>Deepest Vol Discount (Lowest IV/HV)</option>'
     + '<option value="inversion" '+(oppsSelection.sort==='inversion'?'selected':'')+'>Deepest Term Inversion (Lowest Back - Front IV)</option>'
-    + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest 1Y Contract IV Percentile</option>'
+    + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest IV vs. RV Percentile</option>'
     + '<option value="liquidity" '+(oppsSelection.sort==='liquidity'?'selected':'')+'>Highest Open Interest (Liquidity)</option>'
     + '</select></label>';
 
@@ -634,7 +687,7 @@ function opportunitiesPage() {
     + tickerSelect
     + sortSelect
     + '<button id="opps-refresh">Refresh Scan</button>'
-    + '<span class="muted" style="margin-left:auto;font-size:12px;">Updated '+(payload.scan_date ? payload.scan_date.split(' ')[0] : 'Today')+' · Showing '+filtered.length+' opportunities</span>'
+    + '<span class="muted" style="margin-left:auto;font-size:12px;">'+safe(freshnessLabel(payload.freshness,payload.scan_date))+' · Showing '+filtered.length+' opportunities</span>'
     + '</div>'
     + '</div>';
 
@@ -655,15 +708,17 @@ function opportunitiesPage() {
     const termBadgeBg = isInverted ? 'rgba(0, 245, 160, 0.12)' : 'rgba(148, 163, 184, 0.12)';
     const termBadgeCol = isInverted ? 'var(--green)' : '#94a3b8';
 
-    const typeBadge = o.type_badge || (o.ratio_clean < 1.0 ? 'Relative Discount' : 'Fair Value');
+    const percentileDetail = {
+      low_vol:'Front or contract IV at or below the historical realized-vol median',
+      double_edge:'IV below recent realized volatility and front or contract IV at or below the historical realized-vol median'
+    }[o.opportunity_type];
+    const typeBadge = o.opportunity_type==='low_vol'?'IV at or below the RV median':o.type_badge || (o.ratio_clean < 1.0 ? 'Relative Discount' : 'Fair Value');
     const typeBadgeBg = o.opportunity_type === 'double_edge' ? 'rgba(0, 245, 160, 0.2)' :
                          o.opportunity_type === 'relative_discount' ? 'rgba(56, 189, 248, 0.15)' :
                          o.opportunity_type === 'low_vol' ? 'rgba(168, 85, 247, 0.15)' : 'rgba(234, 179, 8, 0.15)';
     const typeBadgeCol = o.opportunity_type === 'double_edge' ? 'var(--green)' :
                           o.opportunity_type === 'relative_discount' ? '#38bdf8' :
                           o.opportunity_type === 'low_vol' ? '#a855f7' : '#eab308';
-
-    const contractIvp = o.contract_iv_percentile != null ? o.contract_iv_percentile : o.iv_percentile;
 
     return '<tr id="opp-row-'+o.ticker+'-'+o.expiration+'" data-ticker="'+o.ticker+'" data-exp="'+o.expiration+'">'
       + '<td style="font-weight:700;color:var(--text);text-align:left;">'+o.ticker+'</td>'
@@ -675,8 +730,8 @@ function opportunitiesPage() {
       + '<td style="text-align:right;">'+pct(o.clean_hv)+'<br><small style="color:var(--muted)">1Y: '+pct(o.hv_1y)+'</small></td>'
       + '<td style="text-align:right;font-weight:700;color:'+vrpColor+';">'+signed(o.vrp_clean,' pp')+'</td>'
       + '<td style="text-align:center;"><strong style="color:'+ratioColor+';">'+o.ratio_clean+'×</strong><br><span style="background:'+badgeBg+';color:'+badgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;">'+badgeText+'</span></td>'
-      + '<td style="text-align:center;"><strong class="vol-regime-text">'+pct(contractIvp)+'</strong><br><small style="color:var(--muted)">Front: '+pct(o.iv_percentile)+'</small></td>'
-      + '<td style="text-align:left;font-size:11px;max-width:320px;white-space:normal;color:#cbd5e1;"><span style="background:'+typeBadgeBg+';color:'+typeBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;display:inline-block;margin-bottom:3px;">'+typeBadge+'</span><br><span style="color:var(--green);font-weight:600;">'+safe(o.recommended_strategy)+'</span></td>'
+      + '<td style="text-align:center;"><strong class="vol-regime-text">'+pct(contractPercentile(o))+'</strong><br><small style="color:var(--muted)">Front '+pct(frontPercentile(o))+'</small></td>'
+      + '<td style="text-align:left;font-size:11px;max-width:320px;white-space:normal;color:#cbd5e1;"><span style="background:'+typeBadgeBg+';color:'+typeBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;display:inline-block;margin-bottom:3px;">'+safe(typeBadge)+'</span><br><span style="color:var(--green);font-weight:600;">'+safe(percentileDetail||o.recommended_strategy)+'</span></td>'
       + '<td style="text-align:right;font-family:var(--mono);">'+contracts(o.total_oi)+'</td>'
       + '</tr>';
   }).join('');
@@ -691,13 +746,13 @@ function opportunitiesPage() {
     '<th scope="col" style="text-align:right;">30D Clean HV</th>',
     '<th scope="col" style="text-align:right;">VRP Spread</th>',
     '<th scope="col" style="text-align:center;">IV / HV Ratio</th>',
-    '<th scope="col" style="text-align:center;">1Y IV Pct</th>',
+    '<th scope="col" style="text-align:center;">IV vs. RV Percentile</th>',
     '<th scope="col" style="text-align:left;">Play Type & Strategy</th>',
     '<th scope="col" style="text-align:right;">Open Interest</th>'
   ].join('');
 
   const tableCard = card(
-    'Systematic Volatility Mispricings',
+    'Relative Volatility',
     'Cheap Implied Volatility Scanner (IV < Clean Realized Volatility & Term Inversions)',
     toolbar
     + '<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Opportunities table" style="max-height:550px;">'
@@ -706,16 +761,15 @@ function opportunitiesPage() {
     + '<tbody>' + (rows || '<tr><td colspan="12" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
     + '</table></div>'
     + '<div class="vol-chart-hint" style="margin-top:12px;line-height:1.5;">'
-    + '<b>Institutional Volatility Edge:</b><br>'
-    + '• <b>Relative Vol Discount (IV &lt; HV):</b> When contract IV trades below 30-Day Clean Realized Volatility (IV/HV &lt; 1.0x), the contract is mathematically underpriced relative to actual price variance.<br>'
-    + '• <b>Term Inversion (Back IV &lt; Front IV):</b> When near-term weekly IV is elevated (high 1Y IV percentile) while long-dated contracts trade at deep discounts, buying cheap back contracts and selling spiked front weeks (Calendar / Diagonal) captures aggressive front-week decay while holding low-cost vega.<br>'
-    + '• <b>Absolute Low Vol (1Y IVP ≤ 50%):</b> Assets with historically depressed volatility regimes across expiries are ideal for outright long LEAP / naked call accumulation.'
+    + '<b>How to read the comparisons</b><br>'
+    + 'An IV/HV ratio below 1 means the expiry’s IV is below the 30-session clean realized-vol estimate. A negative term spread means back-expiry IV is below front-expiry IV.<br>'
+    + 'The IV vs. RV percentile is the share of up to 252 observations of 21-session realized volatility that were below the displayed IV.'
     + '</div>',
     '',
     'wide in'
   );
 
-  const header = hero('Volatility Mispricings', 'Opportunities Desk.', 'Identify institutional contracts where implied volatility (IV) is deeply discounted vs historical realized volatility ($IV < HV$ and low IV percentile) across 3-Month, 6-Month, and LEAP horizons.', payload.scan_date || 'Live Scan', true);
+  const header = hero('Relative Volatility', 'Opportunities Desk.', description, payload.scan_date || 'Live Scan', true);
   return header
     + '<div class="flow-panels in">'
     + kpiSection
@@ -837,7 +891,8 @@ function gammaChart(g, strikes) {
   const all=state.gammaRange==='All saved strikes';
   const span=all?[strikes[0].strike-1,strikes.at(-1).strike+1]:[Math.floor(spot-offset),Math.ceil(spot+offset)];
   const rows=strikes.filter(row=>row.strike>=span[0]&&row.strike<=span[1]);
-  const toggles=control('gammaMode',['Net GEX','Call / Put','Open interest']);
+  const countLabel=gammaContractLabel(g);
+  const toggles=control('gammaMode',['Net GEX','Call / Put','Open interest'],['Net GEX','Call / Put',countLabel]);
   const ranges='<div class="gamma-ranges controls" aria-label="Strike range">'+control('gammaRange',['Relevant',...Object.keys(rangePct),'All saved strikes'])+'</div>';
   if(!rows.length) return card('Strike profile','Gamma Exposure',ranges+'<div class="empty">No saved strikes in this range.</div>',toggles,'gamma-plot in');
   const xValue=v=>L+(R-L)*(v-span[0])/(span[1]-span[0]);
@@ -855,9 +910,10 @@ function gammaChart(g, strikes) {
   marks+=gammaLevels(g).filter(([,v])=>Number.isFinite(v)&&v>=span[0]&&v<=span[1]).map(([label,v,color])=>'<line data-gamma-marker="'+label+'" x1="'+xValue(v)+'" x2="'+xValue(v)+'" y1="'+T+'" y2="'+B+'" stroke="'+color+'" stroke-opacity=".85" stroke-dasharray="3 4"><title>'+label+' '+money(v)+'</title></line>').join('');
   hoverSeries={size:rows.length,x,y:i=>y(values[i][0]||0),strike:i=>rows[i].strike,text:i=>{
     const row=rows[i];
+    const count=(oi,proxy)=>contracts(oi)+' '+countLabel.toLowerCase()+(proxy>0?' · '+contracts(proxy)+' traded as GEX proxy':'');
     return 'Strike '+money(row.strike)+' · '+signed(gammaDistance(row.strike,spot))+' vs. spot'
-      +'<br>Net '+gammaMoney(row.net_gex,'M')+'<br>Calls '+gammaMoney(row.call_gex,'M')+' · '+contracts(row.call_oi)+' OI'
-      +'<br>Puts '+gammaMoney(-row.put_gex,'M')+' · '+contracts(row.put_oi)+' OI';
+      +'<br>Estimated net GEX '+gammaMoney(row.net_gex,'M')+'<br>Calls '+gammaMoney(row.call_gex,'M')+' · '+count(row.call_oi,row.call_volume_proxy)
+      +'<br>Puts '+gammaMoney(-row.put_gex,'M')+' · '+count(row.put_oi,row.put_volume_proxy);
   }};
   const firstTick=Math.ceil(span[0]/5)*5;
   const tickCount=Math.max(0,Math.floor((span[1]-firstTick)/5)+1);
@@ -870,7 +926,7 @@ function gammaChart(g, strikes) {
   const legend=gammaLevels(g).map(([label,,color])=>'<span><i style="background:'+color+'"></i>'+label+'</span>').join('');
   return card('Strike profile','Gamma Exposure',ranges
     +plotFrame('Gamma exposure by strike. Use the arrow keys to inspect strikes.',grid(y,ticks,v=>oi?Math.round(v/1000)+'K':v.toFixed(0)+'M',false),marks,labels,true)
-    +'<div class="chart-note"><span>'+rows.length+' saved strikes · '+(oi?'Open interest in contracts':'GEX in USD millions')+'</span><div class="gamma-legend">'+legend+'</div></div>',toggles,'gamma-plot in');
+    +'<div class="chart-note"><span>'+rows.length+' strikes · '+(oi?countLabel:'Estimated GEX in USD millions')+'</span><div class="gamma-legend">'+legend+'</div></div>',toggles,'gamma-plot in');
 }
 function gammaBreakdown(g, strikes) {
   const closest=target=>Number.isFinite(target)&&target>0 ? strikes.reduce((a,b)=>Math.abs(a.strike-target)<=Math.abs(b.strike-target)?a:b).strike : null;
@@ -908,17 +964,26 @@ function gammaBreakdown(g, strikes) {
     return '<td style="background-color:'+background+'">'+gammaMoney(value,'M')+'</td>';
   };
   const rows=displayed.map(row=>'<tr data-gamma-strike="'+row.strike+'"><td>'+contracts(row.call_oi)+'</td>'+gexCell(row.call_gex,callPeak,'call')+'<th scope="row">'+money(row.strike)+'</th><td>'+signed(gammaDistance(row.strike,g.spot_price))+'</td><td class="'+tone(row.net_gex)+'">'+gammaMoney(row.net_gex,'M')+'</td><td>'+safe(tags.get(row.strike))+'</td>'+gexCell(Number.isFinite(row.put_gex)?-row.put_gex:NaN,putPeak,'put')+'<td>'+contracts(row.put_oi)+'</td></tr>').join('');
-  const labels=['Call OI','Call GEX','Strike','vs. spot','Net GEX','Structural role','Put GEX','Put OI'];
-  const header='<thead><tr><th colspan="2" scope="colgroup">Calls</th><th colspan="4" scope="colgroup">Strike &amp; dealer positioning</th><th colspan="2" scope="colgroup">Puts</th></tr><tr>'+labels.map(label=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead>';
+  const countLabel=gammaContractLabel(g);
+  const labels=['Call '+countLabel.toLowerCase(),'Call GEX','Strike','vs. spot','Est. net GEX','Structural role','Put GEX','Put '+countLabel.toLowerCase()];
+  const header='<thead><tr><th colspan="2" scope="colgroup">Calls</th><th colspan="4" scope="colgroup">Strike &amp; estimated exposure</th><th colspan="2" scope="colgroup">Puts</th></tr><tr>'+labels.map(label=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead>';
   const toggles=control('gammaTable',['Relevant only','All saved strikes'],['Relevant only ('+relevant.length+')','All saved strikes ('+strikes.length+')']);
-  return card('Straddle view','Strike Gamma &amp; Open Interest','<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Scrollable strike breakdown"><table class="gamma-table"><colgroup span="2"></colgroup><colgroup span="4"></colgroup><colgroup span="2"></colgroup>'+header+'<tbody>'+rows+'</tbody></table></div>',toggles,'wide in');
+  return card('Strike breakdown','Estimated Gamma &amp; '+countLabel,'<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Scrollable strike breakdown"><table class="gamma-table"><colgroup span="2"></colgroup><colgroup span="4"></colgroup><colgroup span="2"></colgroup>'+header+'<tbody>'+rows+'</tbody></table></div>',toggles,'wide in');
 }
 function gammaPage(date) {
   const g=activeGamma(), strikes=savedStrikes(g);
-  const header=hero(state.symbol+' / Dealer positioning','Gamma Exposure Map','Explore dealer gamma, key levels, and strike open interest.',g?.date||date,true);
+  const header=hero(state.symbol+' / Estimated exposure','Gamma Exposure Map','Explore estimated gamma exposure, key levels, and strike-level contract data.',g?.date||date,true);
   const filters=gammaFilters(g);
   if(!g||!strikes.length) return header+filters+'<div class="card empty">No saved gamma strikes for '+state.symbol+'. Choose another underlying.</div>';
-  return header+filters+gammaSummary(g)+'<div class="gamma-workspace">'+gammaChart(g,strikes)+gammaBreakdown(g,strikes)+'</div>'+heatmap();
+  const notes=[gammaSourceLabel(g)];
+  if(gammaSource(g)==='simulated_ohlcv') notes.push('Strike counts, gamma, and levels are generated for illustration.');
+  if(gammaSource(g)==='yfinance_options_chain'){
+    notes.push('The model adds call gamma and subtracts put gamma.');
+    if(g.expirations_scanned?.length) notes.push(g.expirations_scanned.length+' expirations');
+    if(g.volume_fallback_contracts>0) notes.push(contracts(g.volume_fallback_contracts)+' traded contracts used as a GEX proxy where open interest was unavailable.');
+    if(g.estimated_iv_series>0) notes.push('Model IV used for '+contracts(g.estimated_iv_series)+' option series.');
+  }
+  return header+filters+'<p class="vol-source-note">'+notes.map(safe).join(' · ')+'</p>'+gammaSummary(g)+'<div class="gamma-workspace">'+gammaChart(g,strikes)+gammaBreakdown(g,strikes)+'</div>'+heatmap();
 }
 function heatmap() {
   const g=activeGamma(), history=gammaRows().filter(row=>row.date<=g?.date).slice(-8);
@@ -930,17 +995,18 @@ function heatmap() {
     const v=row.strikes?.[k]?.[key];
     return Number.isFinite(v)?'<td style="background:rgb('+(v>=0?'var(--positive-rgb)':'var(--negative-rgb)')+' / '+(.09+Math.abs(v)/max*.43)+')">'+(key==='net_gex'?v.toFixed(1):v.toLocaleString())+'</td>':'<td>—</td>';
   }).join('')+'</tr>').join('');
-  return card('Snapshot history',key==='net_gex'?'Net GEX migration · $M':'Call open-interest migration · contracts','<div class="heat-scroll"><table class="heat"><thead><tr><th scope="col">Strike</th>'+history.map(row=>'<th scope="col">'+short(row.date)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>','','wide in');
+  return card('Snapshot history',key==='net_gex'?'Estimated net GEX by session · $M':'Call counts by session · contracts','<div class="heat-scroll"><table class="heat"><thead><tr><th scope="col">Strike</th>'+history.map(row=>'<th scope="col">'+short(row.date)+'<br><small>'+safe(gammaSourceLabel(row))+'</small></th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>','','wide in');
 }
 function gammaStats(g) {
-  return card('Positioning','Gamma levels',g ? '<div class="big '+tone(g.total_net_gex_billions)+'">'+signed(g.total_net_gex_billions,'B')+'</div><p>'+safe(g.regime_short)+' · net gamma exposure</p>'
-    +stat('Call wall',money(g.call_wall),'up')+stat('Zero gamma',money(g.zero_gamma_level),'amber')+stat('Put wall',money(g.put_wall),'down')+stat('Snapshot',safe(g.date)) : '<p>No saved gamma snapshot for '+state.symbol+'.</p>');
+  return card('Estimated exposure','Gamma levels',g ? '<div class="big '+tone(g.total_net_gex_billions)+'">'+signed(g.total_net_gex_billions,'B')+'</div><p>'+safe(g.regime_short)+' · estimated net gamma exposure</p>'
+    +stat('Call wall',money(g.call_wall),'up')+stat('Zero gamma',money(g.zero_gamma_level),'amber')+stat('Put wall',money(g.put_wall),'down')+stat('Snapshot',safe(g.date))+stat('Source',safe(gammaSourceLabel(g))) : '<p>No saved gamma snapshot for '+state.symbol+'.</p>');
 }
 function volStats(expanded) {
   const rows=priceRows(), r=returns(rows), g=latest(), h30=hv(r.slice(-30));
   const same=g?.date===rows.at(-1)[0], iv=g?.current_iv;
   const park=Math.sqrt(rows.slice(-30).reduce((s,row)=>s+Math.log(row[2]/row[3])**2,0)/30*252/(4*Math.log(2)))*100;
-  return card('Volatility','Implied vs. realized','<div class="big amber">'+pct(iv)+'</div><p>Saved implied volatility'+(g?' · '+safe(g.date):' unavailable')+'</p>'+stat('30D realized',pct(h30))+stat('IV − 30D HV',same?signed(iv-h30,' pp'):'—','amber')+(expanded?stat('IV rank',Number.isFinite(g?.iv_rank)?g.iv_rank.toFixed(0)+' / 100':'—')+stat('IV percentile',pct(g?.iv_percentile))+stat('30D clean HV',pct(cleanHv(r.slice(-30))))+stat('30D Parkinson HV',pct(park))+'<details><summary>Volatility methodology</summary><p>Realized volatility uses the sample standard deviation of daily close-to-close returns, annualized over 252 sessions. Clean HV clips returns at three robust standard deviations around the median. Parkinson HV uses daily high–low ranges.</p></details>':'<a class="jump" href="#volatility">Open volatility lab →</a>'));
+  const position=g?.iv_vs_rv_range_position??g?.iv_rank;
+  return card('Volatility','Implied vs. realized','<div class="big amber">'+pct(iv)+'</div><p>Saved implied volatility'+(g?' · '+safe(g.date):' unavailable')+'</p>'+stat('30D realized',pct(h30))+stat('IV − 30D HV',same?signed(iv-h30,' pp'):'—','amber')+(expanded?stat('Position in historical RV range',Number.isFinite(position)?position.toFixed(0)+' / 100':'—')+stat('IV vs. historical RV percentile',pct(g?.iv_vs_rv_percentile??g?.iv_percentile))+stat('30D clean HV',pct(cleanHv(r.slice(-30))))+stat('30D Parkinson HV',pct(park))+'<details><summary>Volatility methodology</summary><p>The percentile compares IV with up to 252 observations of 21-session realized volatility. Realized volatility uses the sample standard deviation of close-to-close returns, annualized over 252 sessions. Clean HV clips returns at three robust standard deviations around the median. Parkinson HV uses daily high–low ranges.</p></details>':'<a class="jump" href="#volatility">Open volatility lab →</a>'));
 }
 function priceStats() {
   const rows=priceRows(), a=rows.at(-1), ch=daily(rows), spot=a[4];
@@ -1308,9 +1374,9 @@ function developerPage() {
   const deskSpecsCard = card(
     'Architecture',
     'Desk Specifications',
-    '<p>Double Edge is a low-latency quantitative workstation built to synthesize multi-asset market intelligence, institutional options dealer positioning, and mathematical confluence scoring.</p>'
+    '<p>Double Edge brings together multi-asset market data, estimated options gamma exposure, and multi-factor scores.</p>'
     + stat('Backend Engine', 'FastAPI & Python 3.12')
-    + stat('Quantitative Models', 'Dealer GEX, Skew, Confluence')
+    + stat('Quantitative Models', 'Estimated GEX, Skew, Confluence')
     + stat('Data Pipelines', 'Direct Market Feeds & CSV Cache')
     + stat('Persistence', 'Vercel Blob Storage')
     + stat('Interface', 'Zero-dependency Modular JS')
@@ -1430,11 +1496,12 @@ function dataKey() {
   if(page==='volatility') return page+'/'+state.symbol+'/'+volSelection.expiry;
   if(page==='gamma') return page+'/'+state.symbol;
 }
-async function readBackend(path) {
-  const response=await fetch('/api/'+path,{signal:AbortSignal.timeout(70000)});
-  if(!response.ok) throw new Error('API returned '+response.status+'.');
+async function readBackend(path, {allowPayloadError=false,body}={}) {
+  const response=await fetch('/api/'+path,{signal:AbortSignal.timeout(70000),
+    ...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
   const value=await response.json();
-  if(!value||value.error) throw new Error(value?.error||'Empty response.');
+  if(!response.ok) throw new Error(value?.error||'API returned '+response.status+'.');
+  if(!value||(value.error&&!allowPayloadError)) throw new Error(value?.error||'Empty response.');
   return value;
 }
 function applyMarketResponse(payload) {
@@ -1444,12 +1511,12 @@ function applyMarketResponse(payload) {
   for(const [ticker,m] of Object.entries(assets)){
     if(!data.overview.assets[ticker]||!Number.isFinite(m?.close)) continue;
     data.overview.assets[ticker]={close:m.close,day:m.pct_1d,week:m.pct_5d,month:m.pct_20d,drawdown:m.drawdown_ath,
-      status:m.tech_status||data.overview.assets[ticker].status};
+      status:m.tech_status||data.overview.assets[ticker].status,freshness:payload.freshness?.[ticker]};
     flowMetrics.set(ticker,m);
   }
   for(const [key,m] of Object.entries(market.ratios||{})){
     if(!Number.isFinite(m?.current)) continue;
-    data.overview.ratios[key.replace('_','/')]={close:m.current,z:m.z_score_50d,week:m.pct_5d,state:m.actionable_state,action:m.action_text};
+    data.overview.ratios[key.replace('_','/')]={close:m.current,z:m.z_score_50d,week:m.pct_5d,state:m.actionable_state,action:m.action_text,freshness:payload.freshness?.[key.replace('/','_')]};
   }
   Object.assign(remoteSparks,payload.sparklines||{});
   if(expiryPattern.test(payload.last_market_session||'')) setMarketSession(payload.last_market_session);
@@ -1478,7 +1545,8 @@ function backendOptionData(payload,symbol) {
   if(!chains.length) throw new Error('No valid expiration chains returned.');
   const smiles=new Map();
   if(payload.smile?.expiration) smiles.set(payload.smile.expiration,payload.smile);
-  optionSnapshots.set(symbol,{...payload,chains,smiles});
+  const forwardPairs=new Map((payload.rv_opportunities||[]).filter(pair=>pair.marks).map(pair=>[pair.front_exp+'/'+pair.back_exp,pair.marks]));
+  optionSnapshots.set(symbol,{...payload,chains,smiles,forwardPairs,receivedAt:Date.now()});
   if(expiryPattern.test(payload.date||'')) setMarketSession(payload.date);
 }
 function gammaSessionDate(payload,fallback) {
@@ -1539,7 +1607,12 @@ async function hydrateView(page,symbol,force) {
     }
   }
   if(page==='gamma'){
-    const p=await readBackend('gamma/'+symbol+(force?'?force=true':''));
+    const p=await readBackend('gamma/'+symbol+(force?'?force=true':''),{allowPayloadError:true});
+    const hasHistory=Array.isArray(p.history)&&p.history.length;
+    if(hasHistory){
+      data.gamma[symbol]=p.history.filter(row=>row&&row.date).sort((a,b)=>a.date.localeCompare(b.date)).slice(-7);
+    }
+    if(p.error) throw new Error(p.error);
     if(!Array.isArray(p.strikes)||!p.strikes.length||!(p.spot_price>0)) throw new Error('No strike profile returned.');
     const fallbackDay = (data.prices[symbol] && data.prices[symbol].length) ? data.prices[symbol].at(-1)[0] : '';
     const day=gammaSessionDate(p,fallbackDay);
@@ -1547,10 +1620,7 @@ async function hydrateView(page,symbol,force) {
     const liveRecord={...p,date:day,strikes:strikesMap};
     currentGamma.set(symbol,liveRecord);
 
-    // Dynamic 7-day retention history sync
-    if(Array.isArray(p.history)&&p.history.length){
-      data.gamma[symbol]=p.history.filter(row=>row&&row.date).sort((a,b)=>a.date.localeCompare(b.date)).slice(-7);
-    } else {
+    if(!hasHistory){
       const existing=(data.gamma[symbol]||[]).filter(row=>row.date!==day);
       existing.push(liveRecord);
       data.gamma[symbol]=existing.sort((a,b)=>a.date.localeCompare(b.date)).slice(-7);
@@ -1560,7 +1630,7 @@ async function hydrateView(page,symbol,force) {
   }
   if(page==='volatility'){
     const expiry=volSelection.expiry;
-    if(force||!optionSnapshots.has(symbol)) backendOptionData(await readBackend('options/'+symbol),symbol);
+    if(force||!optionSnapshots.has(symbol)||Date.now()-optionSnapshots.get(symbol).receivedAt>120000) backendOptionData(await readBackend('options/'+symbol),symbol);
     const current=optionSnapshots.get(symbol);
     if(expiry&&!current.smiles.has(expiry)&&current.chains.some(row=>row.Expiration===expiry)){
       const reply=await readBackend('options/'+symbol+'/smile?expiration='+encodeURIComponent(expiry)+'&spot='+encodeURIComponent(current.spot_price||0));
@@ -1569,7 +1639,7 @@ async function hydrateView(page,symbol,force) {
     }
   }
   if(page==='opportunities'){
-    const p=await readBackend('opportunities'+(force?'?refresh=true':''));
+    const p=await readBackend('opportunities');
     if(!p||!Array.isArray(p.opportunities)) throw new Error('No opportunities returned.');
     remoteOpportunities=p;
   }
@@ -1585,9 +1655,10 @@ function loadPageData(force=false) {
   const key=dataKey();
   if(!key||location.protocol==='file:') return;
   if(pendingPageLoads.has(key)) return pendingPageLoads.get(key);
-  if(!force&&backendRequests.has(key)){
-    if(backendRequests.get(key)==='ready') updateBackendNotice('Original API data · saved history where applicable');
-    if(backendRequests.get(key)==='failed') updateBackendNotice('Saved data shown · original API data unavailable');
+  const recent=backendRequests.get(key);
+  if(!force&&recent&&Date.now()<recent.expiresAt){
+    if(recent.status==='ready') updateBackendNotice('Original API data · saved history where applicable');
+    if(recent.status==='failed') updateBackendNotice('Saved data shown · original API data unavailable');
     return;
   }
   const request=fetchPageData(key,force).finally(()=>pendingPageLoads.delete(key));
@@ -1600,7 +1671,7 @@ async function fetchPageData(key,force) {
   updateBackendNotice('Loading original API data…');
   try {
     await hydrateView(page,symbol,force);
-    backendRequests.set(key,'ready');
+    backendRequests.set(key,{status:'ready',expiresAt:Date.now()+(page==='volatility'?120000:300000)});
     if(dataKey()===key){
       updateBackendNotice('Original API data · saved history where applicable');
       const focused=document.activeElement;
@@ -1609,11 +1680,11 @@ async function fetchPageData(key,force) {
       if(id) byId(id)?.focus({preventScroll:true});
     }
   } catch(error) {
-    backendRequests.set(key,'failed');
+    backendRequests.set(key,{status:'failed',expiresAt:Date.now()+15000});
     if(dataKey()===key){
       updateBackendNotice('Saved data shown · '+error.message);
       if(page==='charts'&&loadedHistories.has(symbol)) render();
-      else if(page==='opportunities') render();
+      else if(page==='opportunities'||page==='gamma') render();
     }
   }
 }
@@ -1656,7 +1727,7 @@ function render() {
   positionNavIndicator();
   byId('crumb').textContent='WORKSPACE / '+titles[page].toUpperCase();
   let html;
-  if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and dealer positioning in one workspace.',(marketSession||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
+  if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and estimated gamma exposure in one workspace.',(marketSession||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
   if(page==='charts') html=tickerExplorer(date);
   if(page==='ratios') html=ratioPage();
   if(page==='volatility') html=volatilityPage(date);
@@ -1680,7 +1751,7 @@ function render() {
   bindChart();
   if(page==='gamma') animateGammaMarkers(previousMarkers);
   if(page==='mag7') bindFlowEmphasis();
-  if(page==='volatility'){bindVolatility();bindVolStudyTips();}
+  if(page==='volatility'){bindVolatility();bindVolStudyTips();void loadForwardPair();}
   if(page==='opportunities') bindOpportunities();
   byId('explorer-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('explorer-symbol')?.focus({preventScroll:true});});
   byId('rotation-pair')?.addEventListener('change',e=>{ratioSelection.pair=e.target.value;render();byId('rotation-pair')?.focus({preventScroll:true});});
@@ -1861,10 +1932,8 @@ ambientMotion.addEventListener('change',renderAmbientChart);
 
 renderAmbientChart();
 const syncStatus=byId('sync-status'), syncButtons=[byId('sync-yfinance'),byId('sync-csv')];
-let resumedAfterSync=false;
 try {
   syncStatus.textContent=sessionStorage.getItem('double-edge-sync-result')||'';
-  resumedAfterSync=Boolean(syncStatus.textContent);
   sessionStorage.removeItem('double-edge-sync-result');
   const priorSymbol=sessionStorage.getItem('double-edge-sync-symbol');
   sessionStorage.removeItem('double-edge-sync-symbol');
@@ -1872,8 +1941,7 @@ try {
 } catch {}
 
 async function requestPreviewSync(source) {
-  const syncPath=location.hostname==='127.0.0.1'&&location.port==='4173'?'/preview/sync-':'/api/preview/sync-';
-  const response=await fetch(syncPath+source,{method:'POST',headers:{'X-Preview-Sync':'1'}});
+  const response=await fetch('/api/preview/sync-'+source,{method:'POST',headers:{'X-Preview-Sync':'1'}});
   const result=await response.json();
   if(result.last_date) setMarketSession(result.last_date);
   return {ok:response.ok,message:result.message||'The preview server could not complete the sync.',last_date:result.last_date};
@@ -1905,33 +1973,13 @@ async function syncPreview(source) {
 }
 syncButtons[0].addEventListener('click',()=>syncPreview('yfinance'));
 syncButtons[1].addEventListener('click',()=>syncPreview('csv'));
-
-async function syncOnStartup() {
-  if(location.protocol==='file:'||resumedAfterSync) return;
-  syncButtons.forEach(button=>button.disabled=true);
-  const results=[];
-  // Both syncs use the same CSV files and ratio cache.
-  for(const [source,label] of [['yfinance','yfinance'],['csv','CSV']]){
-    syncStatus.textContent='Startup sync · '+label+'…';
-    try {
-      results.push(await requestPreviewSync(source));
-    } catch {
-      results.push({ok:false,message:label+' sync could not reach the preview server.'});
-    }
-  }
-  syncStatus.textContent=results.map(result=>result.message).join(' ');
-  syncButtons.forEach(button=>button.disabled=false);
-  if(results.some(result=>result.ok)){
-    backendRequests.clear();
-    const key=dataKey();
-    const pending=pendingPageLoads.get(key);
-    if(pending){
-      await pending;
-      backendRequests.delete(key);
-    }
-    void loadPageData();
-  }
+if(!['127.0.0.1','localhost','[::1]'].includes(location.hostname)){
+  syncButtons.forEach(button=>button.hidden=true);
+  syncStatus.textContent='Market data refreshes on the server schedule.';
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) void loadPageData();});
+setInterval(()=>{if(!document.hidden) void loadPageData();},60000);
+
 
 function playStartup() {
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -1983,7 +2031,6 @@ function playStartup() {
 
 render();
 playStartup();
-void syncOnStartup();
 
 
 
