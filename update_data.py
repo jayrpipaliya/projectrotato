@@ -65,14 +65,26 @@ def refresh_opportunities():
 
     with refresh_lock("opportunities-refresh"):
         started = int(time.time())
-        result = scan_volatility_opportunities(save=False)
+        marks = {}
+        result = scan_volatility_opportunities(save=False, iv_marks=marks)
+        if marks:
+            from gamma_tracker import get_market_session_date
+
+            session = get_market_session_date()
+            key = f"iv_history/{session}.json"
+            mark_content = json.dumps({
+                "session": session, "source": "yfinance_atm_iv", "captured_at": started, "marks": marks
+            }, allow_nan=False).encode("utf-8")
+            if durable_storage.get_blob_token() and not durable_storage.blob_put(key, mark_content, "application/json"):
+                raise OSError("Could not publish constant-maturity IV marks")
+            durable_storage.write_atomic(Path(data_manager.PROCESSED_DIR) / key, mark_content)
         if result.get("scan_timestamp", 0) < started:
             raise OSError("No new opportunities scan was available")
         content = json.dumps(result, allow_nan=False).encode("utf-8")
         if durable_storage.get_blob_token() and not durable_storage.blob_put("opportunities.json", content, "application/json"):
             raise OSError("Could not publish opportunities scan")
         durable_storage.write_atomic(OPPORTUNITIES_FILE, content)
-        return {"message": "Opportunities scan finished.", "as_of": result.get("scan_date")}
+        return {"message": "Opportunities scan finished.", "as_of": result.get("scan_date"), "iv_mark_tickers": len(marks)}
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import re
 import tempfile
 from datetime import datetime
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -23,6 +23,15 @@ def write_atomic(path: Path, content: bytes):
     try:
         with temporary:
             temporary.write(content)
+        # Windows can briefly deny a rename while another process is reading the old file.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.5):
+            try:
+                os.replace(temporary.name, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33}:
+                    raise
+                sleep(delay)
         os.replace(temporary.name, path)
     finally:
         Path(temporary.name).unlink(missing_ok=True)

@@ -70,7 +70,7 @@ async def pin_market_publication(request: Request, call_next):
 
 
 READ_PATHS = {
-    "/api/market-data", "/api/confluence", "/api/ratio/{ratio_name}",
+    "/api/market-data", "/api/confluence", "/api/confluence/{ticker}/study", "/api/ratio/{ratio_name}",
     "/api/ticker/{ticker}", "/api/gamma/{ticker}", "/api/gamma/{ticker}/shift",
     "/api/gamma/{ticker}/heatmap", "/api/gamma/{ticker}/oi-history",
     "/api/gamma/{ticker}/history",
@@ -81,6 +81,7 @@ for route in legacy.app.routes:
     if route.path in READ_PATHS and getattr(route, "methods", None) == {"GET"}:
         app.add_api_route(route.path, route.endpoint, methods=["GET"])
 app.add_api_route("/api/options/{ticker}/forward", legacy.api_options_forward, methods=["POST"])
+app.add_api_route("/api/options/{ticker}/scenario", legacy.api_options_scenario, methods=["POST"])
 
 
 @app.get("/api/preview/history/{ticker}")

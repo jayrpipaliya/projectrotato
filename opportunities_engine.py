@@ -7,9 +7,10 @@ import numpy as np
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from data_manager import PROCESSED_DIR, load_ticker_data
+import data_manager
+from data_manager import load_ticker_data
 from durable_storage import write_atomic
-from options_engine import compare_iv_to_realized_volatility, compute_realized_volatilities, fetch_term_structure
+from options_engine import compare_iv_to_realized_volatility, compute_realized_volatilities, constant_maturity_iv, fetch_term_structure
 
 DEFAULT_UNIVERSE = [
     # Benchmark Indexes & Macro ETFs (Apex Options Volume)
@@ -25,15 +26,19 @@ DEFAULT_UNIVERSE = [
     'JPM', 'BAC', 'GS', 'BA', 'CAT', 'DIS', 'XOM', 'CVX', 'LLY'
 ]
 
-OPPORTUNITIES_FILE = Path(PROCESSED_DIR) / "opportunities.json"
+OPPORTUNITIES_FILE = Path(data_manager.PROCESSED_DIR) / "opportunities.json"
 BASE_PROCESSED_FILE = Path(__file__).resolve().parent / "processed_data" / "opportunities.json"
+
+
+def _opportunities_file():
+    return Path(data_manager.PROCESSED_DIR) / "opportunities.json"
 
 
 def _below_rv_median(*percentiles):
     return any(value is not None and value <= 50 for value in percentiles)
 
 
-def _scan_single_ticker(ticker):
+def _scan_single_ticker(ticker, *, marks=None):
     """Scans a single ticker across expirations for volatility discounts and mispricings."""
     try:
         df_hist = load_ticker_data(ticker)
@@ -47,6 +52,9 @@ def _scan_single_ticker(ticker):
         term_df, spot_price, next_earnings = fetch_term_structure(ticker, hvs_dict=hvs, hv_benchmark=clean_hv)
         if term_df is None or term_df.empty or spot_price is None:
             return ticker, []
+
+        if marks is not None:
+            marks.update(constant_maturity_iv(term_df.to_dict("records")))
 
         front_iv = float(term_df['ATM_IV'].iloc[0])
         front_dte = int(term_df['DTE'].iloc[0])
@@ -96,13 +104,14 @@ def _scan_single_ticker(ticker):
             # Reward IV below historical realized vol alongside relative discounts, inversion, and open interest.
             discount_pts = max(0.0, clean_hv - atm_iv)
             inversion_pts = max(0.0, front_iv - atm_iv)
-            edge_score = (
-                (1.15 - ratio_clean) * 45.0
-                + (discount_pts * 1.5)
-                + (inversion_pts * 1.0)
-                + ((100.0 - contract_iv_pct) * 0.20 if contract_iv_pct is not None else 0.0)
-                + min(np.log10(max(oi, 10.0)) * 2.0, 10.0)
-            )
+            score_components = {
+                "IV/HV ratio": (1.15 - ratio_clean) * 45.0,
+                "IV discount": discount_pts * 1.5,
+                "Term inversion": inversion_pts,
+                "IV vs. RV percentile": (100.0 - contract_iv_pct) * 0.20 if contract_iv_pct is not None else 0.0,
+                "Expiry open interest": min(float(np.log10(max(oi, 10.0))) * 2.0, 10.0),
+            }
+            edge_score = sum(score_components.values())
 
             # Strategic categorization
             is_discount = (ratio_clean < 1.0 or spread_clean < 0)
@@ -175,6 +184,9 @@ def _scan_single_ticker(ticker):
                 "total_oi": oi,
                 "total_vol": vol,
                 "spans_earnings": spans_earnings,
+                "next_earnings": next_earnings.date().isoformat() if next_earnings is not None else None,
+                "atm_quotes": row.get("ATM_Quote_Details") or {},
+                "score_components": {label: round(value, 2) for label, value in score_components.items()},
                 "edge_score": round(edge_score, 1),
                 "edge_tier": edge_tier,
                 "tier_tone": tier_tone,
@@ -187,7 +199,7 @@ def _scan_single_ticker(ticker):
         print(f"[Opportunities Engine] Error scanning {ticker}: {e}")
         return ticker, []
 
-def scan_volatility_opportunities(universe=None, *, save=True):
+def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
     """
     Scans the options universe across 3-Month (~90D), 6-Month (~180D), and LEAP (1Y+) horizons.
     Identifies contracts where Implied Volatility is cheap relative to:
@@ -203,7 +215,8 @@ def scan_volatility_opportunities(universe=None, *, save=True):
     # Scan tickers concurrently with ThreadPoolExecutor
     max_workers = min(6, len(tickers))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(_scan_single_ticker, t): t for t in tickers}
+        ticker_marks = {ticker: {} for ticker in tickers} if iv_marks is not None else {}
+        futures = {executor.submit(_scan_single_ticker, t, marks=ticker_marks.get(t)): t for t in tickers}
         for future in as_completed(futures):
             try:
                 _, ticker_opps = future.result()
@@ -212,6 +225,9 @@ def scan_volatility_opportunities(universe=None, *, save=True):
             except Exception as e:
                 t = futures[future]
                 print(f"[Opportunities Engine] Error resolving future for {t}: {e}")
+
+    if iv_marks is not None:
+        iv_marks.update({ticker: marks for ticker, marks in ticker_marks.items() if marks})
 
     # Safety Guardrail: If live scan yielded 0 opportunities (network/rate limit), fallback to existing cache
     if not opportunities:
@@ -376,14 +392,14 @@ def scan_volatility_opportunities(universe=None, *, save=True):
     }
 
     if save:
-        write_atomic(OPPORTUNITIES_FILE, json.dumps(payload, allow_nan=False).encode("utf-8"))
+        write_atomic(_opportunities_file(), json.dumps(payload, allow_nan=False).encode("utf-8"))
 
     return payload
 
 def _read_cached_opportunities():
     """Reads the most recent valid opportunities cache from disk."""
     candidates = [
-        Path(PROCESSED_DIR) / "opportunities.json",
+        _opportunities_file(),
         Path(__file__).resolve().parent / "processed_data" / "opportunities.json",
         Path(__file__).resolve().parent / ".runtime" / "opportunities.json"
     ]

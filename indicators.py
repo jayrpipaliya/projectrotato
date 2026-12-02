@@ -245,6 +245,16 @@ def compute_all_metrics(df: pd.DataFrame, iv: float = None) -> dict:
         "edge_match": edge_match
     }
 
+def summarize_historical_returns(returns) -> dict:
+    values = np.asarray(returns, dtype=float)
+    values = values[np.isfinite(values)]
+    return {
+        "sample_size": len(values),
+        "positive_rate": round(float((values > 0).mean()) * 100, 1) if len(values) else None,
+        "median_return": round(float(np.median(values)) * 100, 2) if len(values) else None,
+    }
+
+
 def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr_stretch: float, curr_rvol: float, above_50: bool) -> dict:
     """
     Scans the entire price history for similar technical setups and returns forward probabilities.
@@ -288,6 +298,21 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
             last_idx = idx
 
     sample_size = len(filtered_indices)
+    # Use independent 20-session observations over the same eligible history.
+    starts = np.arange(max(0, len(closes) - 61) % 20, len(closes) - 60, 20)
+    baseline = summarize_historical_returns(closes[starts + 20] / closes[starts] - 1)
+    independent = []
+    for start in valid_indices:
+        if not independent or start - independent[-1] >= 20:
+            independent.append(start)
+    independent = np.asarray(independent, dtype=int)
+    analogue = summarize_historical_returns(closes[independent + 20] / closes[independent] - 1)
+    comparison = {
+        "horizon": 20,
+        "baseline": baseline,
+        "analogue": analogue,
+        "direction": "underlying_return",
+    }
     if sample_size < 5:
         return {
             "rule_name": rule_name,
@@ -296,7 +321,8 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
             "win_rate_20d": 0.0,
             "win_rate_60d": 0.0,
             "median_return_20d": 0.0,
-            "max_adverse_excursion": 0.0
+            "max_adverse_excursion": 0.0,
+            "comparison": comparison
         }
 
     ret_5d = [(closes[i+5] / closes[i] - 1) * 100 for i in filtered_indices]
@@ -322,5 +348,6 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
         "win_rate_20d": round(win_20d, 1),
         "win_rate_60d": round(win_60d, 1),
         "median_return_20d": round(med_20d, 2),
-        "max_adverse_excursion": round(avg_mae, 2)
+        "max_adverse_excursion": round(avg_mae, 2),
+        "comparison": comparison
     }

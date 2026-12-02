@@ -1,9 +1,9 @@
 import numpy as np
 import pandas as pd
 from data_manager import load_ticker_data, MAG_7, INDEXES, SECTORS
-from indicators import compute_all_metrics
+from indicators import compute_all_metrics, summarize_historical_returns
 
-def compute_confluence_score(ticker: str, market_narrative: dict = None) -> dict:
+def compute_confluence_score(ticker: str, market_narrative: dict = None, *, prices=None, benchmark=None) -> dict:
     """
     Computes a multi-factor conviction score from -100 (Deep Bearish Red) to +100 (Deep Bullish Green).
     Scores 7 independent confirmation layers:
@@ -15,7 +15,7 @@ def compute_confluence_score(ticker: str, market_narrative: dict = None) -> dict
     6. Macro & Sector Confluence (Relative performance vs SPY and sector flows)
     7. Historical Probability & Statistical Edge (20-Year Backtested Win Rates & Median Returns)
     """
-    df = load_ticker_data(ticker)
+    df = load_ticker_data(ticker) if prices is None else prices
     if df.empty or len(df) < 60:
         return {}
 
@@ -253,13 +253,19 @@ def compute_confluence_score(ticker: str, market_narrative: dict = None) -> dict
     # LAYER 6: MACRO & SECTOR CONFLUENCE (Max +/- 15 pts)
     # -------------------------------------------------------------
     # If SPY or QQQ is in uptrend and asset has positive relative strength
-    spy_df = load_ticker_data("SPY")
-    spy_close = spy_df["Close"].iloc[-1]
-    spy_ema50 = spy_df["Close"].ewm(span=50, adjust=False).mean().iloc[-1]
-    spy_pct_5d = (spy_close / spy_df["Close"].iloc[-6] - 1) * 100 if len(spy_df) > 5 else 0.0
-
-    rel_strength = pct_5d - spy_pct_5d
-    if rel_strength > 1.0 and spy_close > spy_ema50:
+    spy_df = load_ticker_data("SPY") if benchmark is None else benchmark
+    if not spy_df.empty:
+        spy_df = spy_df.loc[spy_df["Date"] <= df["Date"].iloc[-1]]
+    if len(spy_df) >= 6:
+        spy_close = spy_df["Close"].iloc[-1]
+        spy_ema50 = spy_df["Close"].ewm(span=50, adjust=False).mean().iloc[-1]
+        rel_strength = pct_5d - (spy_close / spy_df["Close"].iloc[-6] - 1) * 100
+    else:
+        rel_strength = None
+    if rel_strength is None:
+        checklist.append({"layer": "Macro Confluence", "status": "NEUTRAL", "points": "0",
+                          "detail": "Benchmark history unavailable for this session."})
+    elif rel_strength > 1.0 and spy_close > spy_ema50:
         score += 15
         bull_confirmations += 1
         checklist.append({
@@ -393,3 +399,44 @@ def compute_all_confluences(tickers: list[str]) -> list[dict]:
         if res:
             results.append(res)
     return sorted(results, key=lambda x: x["score"], reverse=True)
+
+
+def study_confluence(ticker: str) -> dict:
+    prices, benchmark = load_ticker_data(ticker), load_ticker_data("SPY")
+    if len(prices) < 66:
+        return {}
+    current = compute_confluence_score(ticker, prices=prices, benchmark=benchmark)
+    previous = compute_confluence_score(ticker, prices=prices.iloc[:-1], benchmark=benchmark)
+    previous_points = {layer["layer"]: int(layer["points"]) for layer in previous.get("checklist", [])}
+    changes = [
+        {"layer": layer["layer"], "previous": previous_points[layer["layer"]], "current": int(layer["points"])}
+        for layer in current["checklist"]
+        if layer["layer"] in previous_points and previous_points[layer["layer"]] != int(layer["points"])
+    ]
+    # Sample every twentieth close over five years and score using only history through that close.
+    window, horizon = 5 * 252, 20
+    closes = prices["Close"].to_numpy()
+    thresholds = (-65, -25, 25, 65)
+    bands = [[] for _ in range(5)]
+    baseline = []
+    for index in range(len(prices) - horizon - 1, max(248, len(prices) - window) - 1, -horizon):
+        scored = compute_confluence_score(ticker, prices=prices.iloc[:index + 1], benchmark=benchmark)
+        if not scored:
+            continue
+        score = scored["score"]
+        band = 0 if score <= thresholds[0] else 1 if score <= thresholds[1] else 2 if score < thresholds[2] else 3 if score < thresholds[3] else 4
+        outcome = closes[index + horizon] / closes[index] - 1
+        bands[band].append(outcome)
+        baseline.append(outcome)
+    return {
+        "as_of": current["metrics"]["date"],
+        "previous_as_of": previous.get("metrics", {}).get("date"),
+        "score_change": current["score"] - previous["score"] if previous else None,
+        "changes": changes,
+        "horizon": horizon,
+        "baseline": summarize_historical_returns(baseline),
+        "bands": [
+            {"label": label, **summarize_historical_returns(values)}
+            for label, values in zip(("≤−65", "−64 to −25", "−24 to +24", "+25 to +64", "≥+65"), bands)
+        ],
+    }

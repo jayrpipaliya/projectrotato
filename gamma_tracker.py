@@ -42,6 +42,19 @@ def _safe_float(val, default: float = 0.0) -> float:
         return default
 
 
+def _reported_zero_gamma(snapshot):
+    level = _safe_float(snapshot.get("zero_gamma_level"), 0.0)
+    if not math.isfinite(level) or level <= 0:
+        return None
+    status = snapshot.get("zero_gamma_status")
+    if status and status != "crossing_found":
+        return None
+    if not status and level == _safe_float(snapshot.get("spot_price")) and gamma_snapshot_source(snapshot) != "simulated_ohlcv":
+        # Older rows could use spot as their fallback, so a matching level is unverified.
+        return None
+    return level
+
+
 def format_signed_currency(val: float, suffix: str = "M", decimals: int = 1) -> str:
     """
     Format signed currency cleanly (+45.2M, -$12.5M, +$0.25B)
@@ -193,6 +206,7 @@ def load_gamma_history(ticker: str = None) -> dict:
                     item_copy = dict(item)
                     item_copy["date"] = clean_d
                     item_copy["source"] = gamma_snapshot_source(item)
+                    item_copy["zero_gamma_level"] = _reported_zero_gamma(item)
                     deduped[clean_d] = item_copy
         sorted_items = [deduped[d] for d in sorted(deduped.keys())]
         return sorted_items[-7:]
@@ -253,6 +267,7 @@ def record_gamma_snapshot(ticker: str, profile: dict) -> bool:
         "put_wall": profile.get("put_wall"),
         "put_wall_gex_m": profile.get("put_wall_gex_m"),
         "zero_gamma_level": profile.get("zero_gamma_level"),
+        "zero_gamma_status": profile.get("zero_gamma_status"),
         "total_net_gex_billions": profile.get("total_net_gex_billions"),
         "total_call_gex_billions": profile.get("total_call_gex_billions"),
         "total_put_gex_billions": profile.get("total_put_gex_billions"),
@@ -353,9 +368,9 @@ def compute_gamma_shift(ticker: str) -> dict:
         pw_signal = f"Support Pinned at ${pw_c:,.2f} — Stationary Bid Floor"
 
     # Zero Gamma Flip
-    zg_c = _safe_float(curr.get("zero_gamma_level"), spot_c)
-    zg_p = _safe_float(prev.get("zero_gamma_level"), zg_c)
-    zg_shift = zg_c - zg_p
+    zg_c = _reported_zero_gamma(curr)
+    zg_p = _reported_zero_gamma(prev) if comparable_previous else None
+    zg_shift = round(zg_c - zg_p, 2) if zg_c is not None and zg_p is not None else None
 
     # Net GEX Velocity
     net_c = _safe_float(curr.get("total_net_gex_billions"), 0.0)
@@ -420,10 +435,11 @@ def compute_gamma_shift(ticker: str) -> dict:
 
     # Institutional Executive Synthesis
     if is_baseline_only:
+        zero_gamma_text = f"Zero Flip at ${zg_c:,.2f}" if zg_c is not None else "Zero flip unavailable"
         synthesis = (
             f"{t_up} Baseline Gamma Profile ({curr.get('date')}): "
             f"Call Wall at ${cw_c:,.2f}, Put Wall at ${pw_c:,.2f}, "
-            f"Zero Flip at ${zg_c:,.2f}, Net GEX at {format_signed_currency(net_c, 'B', 2)}. "
+            f"{zero_gamma_text}, Net GEX at {format_signed_currency(net_c, 'B', 2)}. "
             f"Session change requires two options-chain snapshots."
         )
     else:
@@ -456,8 +472,9 @@ def compute_gamma_shift(ticker: str) -> dict:
         "put_wall_status": pw_status,
         "put_wall_signal": pw_signal,
         "zero_gamma_current": zg_c,
+        "zero_gamma_status": curr.get("zero_gamma_status"),
         "zero_gamma_previous": zg_p if comparable_previous else None,
-        "zero_gamma_shift": round(zg_shift, 2) if comparable_previous else None,
+        "zero_gamma_shift": zg_shift,
         "net_gex_current_b": round(net_c, 3),
         "net_gex_previous_b": round(net_p, 3) if comparable_previous else None,
         "net_gex_velocity_b": round(net_delta, 3) if comparable_previous else None,
@@ -499,7 +516,7 @@ def compute_advanced_gamma_analytics(ticker: str) -> dict:
     spot = _safe_float(curr.get("spot_price"), 100.0)
     cw = _safe_float(curr.get("call_wall"), spot)
     pw = _safe_float(curr.get("put_wall"), spot)
-    zg = _safe_float(curr.get("zero_gamma_level"), spot)
+    zg = _reported_zero_gamma(curr)
     net_gex_b = _safe_float(curr.get("total_net_gex_billions"), 0.0)
     vel_b = _safe_float(shift.get("net_gex_velocity_b"), 0.0)
 
@@ -674,7 +691,7 @@ def generate_gamma_heatmap_matrix(ticker: str, mode: str = "net_gex", max_days: 
     spots = [_safe_float(h.get("spot_price"), 0.0) for h in history_slice]
     call_walls = [_safe_float(h.get("call_wall"), 0.0) for h in history_slice]
     put_walls = [_safe_float(h.get("put_wall"), 0.0) for h in history_slice]
-    zero_gammas = [_safe_float(h.get("zero_gamma_level"), 0.0) for h in history_slice]
+    zero_gammas = [_reported_zero_gamma(h) for h in history_slice]
     net_gex_b = [_safe_float(h.get("total_net_gex_billions"), 0.0) for h in history_slice]
 
     # Collect universal strike universe across all dates in slice
@@ -797,7 +814,7 @@ def get_historical_oi_migration(ticker: str, max_days: int = 5) -> dict:
     spot = _safe_float(curr.get("spot_price"), 100.0)
     cw = _safe_float(curr.get("call_wall"), 0.0)
     pw = _safe_float(curr.get("put_wall"), 0.0)
-    zg = _safe_float(curr.get("zero_gamma_level"), 0.0)
+    zg = _reported_zero_gamma(curr)
 
     # Gather union of all strikes present in the history slice and per-snapshot strike boundaries
     strike_set = set()
@@ -882,7 +899,7 @@ def get_historical_oi_migration(ticker: str, max_days: int = 5) -> dict:
         elif pw > 0 and abs(k - pw) < 0.25:
             role = "Put Wall Floor"
             role_type = "put_wall"
-        elif zg > 0 and abs(k - zg) < 0.45:
+        elif zg is not None and abs(k - zg) < 0.45:
             role = "Zero Vol Flip"
             role_type = "zero_flip"
         elif abs(k - spot) / spot < 0.0035:

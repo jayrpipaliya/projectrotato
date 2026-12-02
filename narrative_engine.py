@@ -1,7 +1,44 @@
 import pandas as pd
 import numpy as np
 from data_manager import load_ticker_data, SECTORS, INDEXES, MAG_7, MACRO_ASSETS
-from indicators import compute_all_metrics
+from indicators import compute_all_metrics, summarize_historical_returns
+
+
+def study_ratio_setups(ratio_name: str, ratio: pd.DataFrame) -> dict:
+    numerator, denominator = ratio_name.upper().split("_")
+    legs = []
+    as_of = ratio["Date"].iloc[-1]
+    for ticker in (numerator, denominator):
+        prices = load_ticker_data(ticker)
+        if prices.empty:
+            continue
+        aligned = ratio[["Date"]].merge(prices[["Date", "Close"]], on="Date", how="inner")
+        closes = aligned["Close"]
+        if aligned.empty or aligned["Date"].iloc[-1] != as_of:
+            continue
+        legs.append({
+            "ticker": ticker,
+            **{f"return_{days}d": round(float(closes.iloc[-1] / closes.iloc[-days - 1] - 1) * 100, 2)
+               if len(closes) > days and closes.iloc[-days - 1] > 0 else None for days in (5, 20)},
+        })
+
+    horizon = 20
+    close, ema = ratio["Close"], ratio["EMA50"]
+    upper, lower = ratio["Upper2"], ratio["Lower2"]
+    signals = (
+        ("Upper band touch", (close >= upper) & (close.shift() < upper.shift())),
+        ("Lower band touch", (close <= lower) & (close.shift() > lower.shift())),
+        ("50 EMA reclaim", (close > ema) & (close.shift() <= ema.shift())),
+    )
+    outcomes = close.shift(-horizon) / close - 1
+    events = []
+    for label, signal in signals:
+        starts = []
+        for index in np.flatnonzero(signal.to_numpy() & outcomes.notna().to_numpy()):
+            if not starts or index - starts[-1] >= horizon:
+                starts.append(index)
+        events.append({"label": label, **summarize_historical_returns(outcomes.iloc[starts])})
+    return {"horizon": horizon, "legs": legs, "events": events}
 
 def compute_ratio_analytics(ratio_name: str) -> dict:
     """Computes price, 5D/20D trend, 20 EMA, 50 EMA, and actionable states for synthetic pairs."""
@@ -211,15 +248,16 @@ def analyze_market_narrative() -> dict:
     defensive_constituents = ["XLU", "XLP", "XLV"]
     energy_constituents = ["XLE"]
 
-    growth_vals = [sector_results[s]["pct_5d"] for s in growth_constituents if s in sector_results]
-    cyclical_vals = [sector_results[s]["pct_5d"] for s in cyclical_constituents if s in sector_results]
-    defensive_vals = [sector_results[s]["pct_5d"] for s in defensive_constituents if s in sector_results]
-    energy_vals = [sector_results[s]["pct_5d"] for s in energy_constituents if s in sector_results]
+    def basket_return(members):
+        values = [sector_results.get(symbol, {}).get("pct_5d") for symbol in members]
+        if any(value is None or not np.isfinite(value) for value in values):
+            return None
+        return float(np.mean(values))
 
-    growth_avg_5d = float(np.mean(growth_vals)) if growth_vals else 0.0
-    cyclical_avg_5d = float(np.mean(cyclical_vals)) if cyclical_vals else 0.0
-    defensive_avg_5d = float(np.mean(defensive_vals)) if defensive_vals else 0.0
-    energy_5d = float(np.mean(energy_vals)) if energy_vals else 0.0
+    growth_avg_5d = basket_return(growth_constituents)
+    cyclical_avg_5d = basket_return(cyclical_constituents)
+    defensive_avg_5d = basket_return(defensive_constituents)
+    energy_5d = basket_return(energy_constituents)
 
     # 4. Mag 7 Dispersion
     mag7_results = {}
@@ -237,37 +275,46 @@ def analyze_market_narrative() -> dict:
         if met_a:
             macro_results[asset] = met_a
 
-    tlt_5d = macro_results.get("TLT", {}).get("pct_5d", 0.0)
-    gld_5d = macro_results.get("GLD", {}).get("pct_5d", 0.0)
-    uso_5d = macro_results.get("USO", {}).get("pct_5d", 0.0)
-    ibit_5d = macro_results.get("IBIT", {}).get("pct_5d", 0.0)
+    tlt_5d = macro_results.get("TLT", {}).get("pct_5d")
+    gld_5d = macro_results.get("GLD", {}).get("pct_5d")
+    uso_5d = macro_results.get("USO", {}).get("pct_5d")
+    ibit_5d = macro_results.get("IBIT", {}).get("pct_5d")
 
     macro_notes = []
-    if tlt_5d < -1.5:
+    if tlt_5d is not None and tlt_5d < -1.5:
         macro_notes.append("Treasury yields rising (TLT weak), creating multiple pressure on long-duration tech.")
-    elif tlt_5d > 1.5:
+    elif tlt_5d is not None and tlt_5d > 1.5:
         macro_notes.append("Bonds bidding up (TLT strong), signaling falling yield expectations or flight-to-safety.")
 
-    if gld_5d > 1.5 and tlt_5d <= 0:
+    if gld_5d is not None and tlt_5d is not None and gld_5d > 1.5 and tlt_5d <= 0:
         macro_notes.append("Gold outperforming bonds (GLD strong), pricing in negative real yields or monetary debasement.")
 
-    if uso_5d > 3.0:
+    if uso_5d is not None and uso_5d > 3.0:
         macro_notes.append("Crude oil (USO) surging, introducing commodity cost-push inflation risks.")
 
-    if ibit_5d > 3.0:
+    if ibit_5d is not None and ibit_5d > 3.0:
         macro_notes.append("Bitcoin (IBIT) expanding, signaling robust speculative risk-on liquidity.")
-    elif ibit_5d < -4.0:
+    elif ibit_5d is not None and ibit_5d < -4.0:
         macro_notes.append("Bitcoin (IBIT) de-risking, warning of tightening speculative liquidity.")
 
-    macro_context_str = " | ".join(macro_notes) if macro_notes else "Macro cross-assets (Gold, Oil, Bonds, Bitcoin) trading in balanced ranges."
+    if not all(value is not None and np.isfinite(value) for value in (tlt_5d, gld_5d, uso_5d, ibit_5d)):
+        macro_notes.append("Cross-asset coverage is incomplete.")
+    macro_context_str = " | ".join(macro_notes) if macro_notes else "No cross-asset threshold was triggered."
 
     # 5. Narrative Identification
-    narrative_title = "Secular Uptrend with Balanced Participation"
-    narrative_detail = "Capital is moving evenly across growth, cyclicals, and defensives."
-    risk_level = "Low to Moderate"
+    narrative_status = "available"
+    narrative_title = "No dominant sector rotation"
+    narrative_detail = "The available sector returns did not trigger a rotation rule."
+    risk_level = "Undetermined"
+    small_cap_leadership = iwm_qqq.get("pct_5d")
+    concentration = spy_rsp.get("z_score_50d")
 
-    # Check for Defensive Flight
-    if defensive_avg_5d > growth_avg_5d + 2.0 and defensive_avg_5d > 1.0:
+    if any(value is None for value in (growth_avg_5d, cyclical_avg_5d, defensive_avg_5d, energy_5d)):
+        narrative_status = "unavailable"
+        narrative_title = "Market narrative unavailable"
+        narrative_detail = "Complete sector basket returns are required to identify a market regime."
+        risk_level = "Unavailable"
+    elif defensive_avg_5d > growth_avg_5d + 2.0 and defensive_avg_5d > 1.0:
         narrative_title = "Stealth De-Risking / Defensive Flight"
         narrative_detail = (
             "Smart money is quietly parking into defensive yield proxies (Utilities, Staples, Healthcare) "
@@ -275,7 +322,7 @@ def analyze_market_narrative() -> dict:
         )
         risk_level = "Elevated Caution"
     # Check for Broadening / Reflation
-    elif cyclical_avg_5d > growth_avg_5d + 1.5 and iwm_qqq.get("pct_5d", 0) > 1.0:
+    elif cyclical_avg_5d > growth_avg_5d + 1.5 and small_cap_leadership is not None and small_cap_leadership > 1.0:
         narrative_title = "Broadening & Cyclical Reflation (Soft Landing)"
         narrative_detail = (
             "Capital is rotating aggressively out of crowded mega-cap tech into Financials, Industrials, and Small-Caps (IWM). "
@@ -283,7 +330,7 @@ def analyze_market_narrative() -> dict:
         )
         risk_level = "Bullish / Risk-On"
     # Check for Tech Climax / Narrow Breadth Squeeze
-    elif growth_avg_5d > cyclical_avg_5d + 2.0 and spy_rsp.get("z_score_50d", 0) > 1.5:
+    elif growth_avg_5d > cyclical_avg_5d + 2.0 and concentration is not None and concentration > 1.5:
         narrative_title = "Mega-Cap Tech Climax & Narrow Breadth"
         narrative_detail = (
             "Rally is highly concentrated in Mag 7 and Semiconductor names while equal-weight RSP and broader sectors lag. "
@@ -306,6 +353,7 @@ def analyze_market_narrative() -> dict:
         risk_level = "High Volatility / Prime Asymmetric Long Dip Opportunity"
 
     return {
+        "narrative_status": narrative_status,
         "narrative_title": narrative_title,
         "narrative_detail": narrative_detail,
         "risk_level": risk_level,
@@ -315,19 +363,19 @@ def analyze_market_narrative() -> dict:
             "QQQ_RSP": qqq_rsp,
             "IWM_QQQ": iwm_qqq
         },
-        "baskets_5d": {
-            "Growth (XLK, SMH, XLC, XLY)": round(growth_avg_5d, 2),
-            "Cyclicals (XLF, XLI, XLB)": round(cyclical_avg_5d, 2),
-            "Defensives (XLU, XLP, XLV)": round(defensive_avg_5d, 2),
-            "Energy (XLE)": round(energy_5d, 2),
-            "Growth": round(growth_avg_5d, 2),
-            "Cyclical": round(cyclical_avg_5d, 2),
-            "Defensive": round(defensive_avg_5d, 2),
-            "Energy": round(energy_5d, 2),
-            "Growth (XLK, XLC, XLY)": round(growth_avg_5d, 2),
-            "Growth (XLK, SMH, XLC)": round(growth_avg_5d, 2),
-            "Cyclicals (XLI, XLF, XME)": round(cyclical_avg_5d, 2)
-        },
+        "baskets_5d": {label: round(value, 2) if value is not None else None for label, value in {
+            "Growth (XLK, SMH, XLC, XLY)": growth_avg_5d,
+            "Cyclicals (XLF, XLI, XLB)": cyclical_avg_5d,
+            "Defensives (XLU, XLP, XLV)": defensive_avg_5d,
+            "Energy (XLE)": energy_5d,
+            "Growth": growth_avg_5d,
+            "Cyclical": cyclical_avg_5d,
+            "Defensive": defensive_avg_5d,
+            "Energy": energy_5d,
+            "Growth (XLK, XLC, XLY)": growth_avg_5d,
+            "Growth (XLK, SMH, XLC)": growth_avg_5d,
+            "Cyclicals (XLI, XLF, XME)": cyclical_avg_5d
+        }.items()},
         "macro_assets": macro_results,
         "sectors": sector_results,
         "mag7": mag7_results

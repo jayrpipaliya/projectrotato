@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -36,8 +36,8 @@ from data_manager import (
     PROCESSED_DIR
 )
 from indicators import compute_all_metrics
-from narrative_engine import analyze_market_narrative, compute_ratio_analytics
-from confluence_engine import compute_all_confluences
+from narrative_engine import analyze_market_narrative, compute_ratio_analytics, study_ratio_setups
+from confluence_engine import compute_all_confluences, study_confluence
 
 try:
     from dotenv import load_dotenv
@@ -48,7 +48,8 @@ except Exception:
 app = FastAPI(title="Double Edge Quantitative Market Intelligence Desk")
 
 def clean_json(obj):
-    return json.loads(json.dumps(obj, default=lambda x: int(x) if isinstance(x, np.integer) else float(x) if isinstance(x, np.floating) else str(x)))
+    encoded = json.dumps(obj, default=lambda x: int(x) if isinstance(x, np.integer) else float(x) if isinstance(x, np.floating) else str(x))
+    return json.loads(encoded, parse_constant=lambda _: None)
 
 _CACHE = {}
 
@@ -143,9 +144,28 @@ def api_market_data():
 def api_confluence(scope: str = Query("core")):
     return clean_json(get_cached_confluence(scope))
 
+
+@app.get("/api/confluence/{ticker}/study")
+def api_confluence_study(ticker: str):
+    symbol = ticker.upper()
+    if symbol not in MAG_7 + INDEXES + SECTORS + MACRO_ASSETS:
+        return JSONResponse({"error": "No bias study for this asset."}, status_code=404)
+    version = data_manager.current_publication().get("snapshot_id")
+    key = f"bias_study_{symbol}"
+    cached = _CACHE.get(key)
+    if cached and cached[0] == version and time.monotonic() < cached[1]:
+        return cached[2]
+    study = clean_json(study_confluence(symbol))
+    _CACHE[key] = (version, time.monotonic() + 300, study)
+    return study
+
+
 @app.get("/api/ratio/{ratio_name}")
 def api_ratio(ratio_name: str):
-    df = load_ticker_data(ratio_name)
+    key = ratio_name.upper().replace("/", "_")
+    if key not in {"SPY_RSP", "QQQ_RSP", "IWM_QQQ"}:
+        return {"error": "Ratio not found"}
+    df = load_ticker_data(key)
     if df.empty:
         return {"error": "Ratio not found"}
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
@@ -162,7 +182,8 @@ def api_ratio(ratio_name: str):
         "ema50": [round(float(v), 4) if v == v else None for v in sub["EMA50"]],
         "sma50": [round(float(v), 4) if v == v else None for v in sub["EMA50"]],
         "upper2": [round(float(v), 4) if v == v else None for v in sub["Upper2"]],
-        "lower2": [round(float(v), 4) if v == v else None for v in sub["Lower2"]]
+        "lower2": [round(float(v), 4) if v == v else None for v in sub["Lower2"]],
+        "study": study_ratio_setups(key, df),
     })
 
 @app.get("/api/ticker/{ticker}")
@@ -301,7 +322,7 @@ def _forward_key():
 
 def _sign_forward_snapshot(ticker, chains, issued_at):
     rows = [[chain.get(field) for field in _FORWARD_FIELDS] for chain in chains]
-    content = base64.urlsafe_b64encode(zlib.compress(json.dumps([ticker, issued_at, rows], allow_nan=False).encode()))
+    content = base64.urlsafe_b64encode(zlib.compress(json.dumps(clean_json([ticker, issued_at, rows]), allow_nan=False).encode()))
     signature = hmac.digest(_forward_key(), b"forward-v1:" + content, "sha256").hex()
     return content.decode() + "." + signature
 
@@ -330,6 +351,40 @@ class ForwardPairRequest(BaseModel):
     back: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
+class PaperOptionScenario(BaseModel):
+    side: Literal["call", "put"]
+    spot: float = Field(gt=0, le=1_000_000_000)
+    strike: float = Field(gt=0, le=1_000_000_000)
+    iv: float = Field(gt=0, le=500)
+    dte: int = Field(gt=0, le=730)
+    spot_change: float = Field(ge=-50, le=50)
+    iv_change: float = Field(ge=-50, le=50)
+    elapsed: int = Field(ge=0, le=730)
+
+
+@app.post("/api/options/{ticker}/scenario")
+def api_options_scenario(ticker: str, payload: PaperOptionScenario):
+    from options_engine import black_scholes_price, get_dividend_yield
+
+    scenario_iv = payload.iv + payload.iv_change
+    if scenario_iv <= 0 or payload.elapsed > payload.dte:
+        return JSONResponse({"error": "Choose positive IV and a date on or before expiration."}, status_code=422)
+    spot = payload.spot * (1 + payload.spot_change / 100)
+    remaining = payload.dte - payload.elapsed
+    is_call = payload.side == "call"
+    dividend = get_dividend_yield(ticker.upper())
+    start = black_scholes_price(payload.spot, payload.strike, payload.dte / 365.25, payload.iv / 100,
+                                q=dividend, is_call=is_call)
+    if remaining:
+        end = black_scholes_price(spot, payload.strike, remaining / 365.25, scenario_iv / 100,
+                                  q=dividend, is_call=is_call)
+    else:
+        end = max(0.0, spot - payload.strike if is_call else payload.strike - spot)
+    return {"initial_value": round(float(start), 2), "scenario_value": round(float(end), 2),
+            "change": round(float(end - start), 2), "spot": round(spot, 2), "iv": round(scenario_iv, 2),
+            "remaining_days": remaining}
+
+
 @app.post("/api/options/{ticker}/forward")
 def api_options_forward(ticker: str, payload: ForwardPairRequest):
     content, _, signature = payload.snapshot.partition(".")
@@ -351,7 +406,7 @@ def api_options_forward(ticker: str, payload: ForwardPairRequest):
 def api_options(ticker: str, direction: str = Query(None), side: str = Query(None), expiration: str = Query(None)):
     try:
         t_up = ticker.upper()
-        from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, fetch_term_structure
+        from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, constant_maturity_iv, fetch_term_structure
         df_hist = load_ticker_data(t_up)
         hvs = compute_realized_volatilities(df_hist, ticker_symbol=t_up)
         clean_hv = float(hvs.get('HV_30_clean', hvs.get('HV_30', 20.0)))
@@ -600,6 +655,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             "iv_stats": iv_stats,
             "term_regime": term_regime,
             "term_chains": enriched_chains,
+            "constant_maturity_iv": constant_maturity_iv(enriched_chains),
             "expirations": expirations_list,
             "selected_expiration": chosen_exp,
             "smile": smile_payload,
@@ -672,8 +728,21 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
 @app.get("/api/opportunities")
 def api_opportunities(refresh: bool = False):
     try:
-        from opportunities_engine import _read_cached_opportunities
-        payload = _read_cached_opportunities()
+        from opportunities_engine import _read_cached_opportunities, get_opportunities_data, scan_volatility_opportunities
+        if refresh:
+            started = int(time.time())
+            payload = scan_volatility_opportunities()
+            if not payload:
+                return JSONResponse({"error": "No published opportunities scan is available."}, status_code=503)
+            timestamp = payload.get("scan_timestamp")
+            is_fresh = bool(timestamp and timestamp >= started)
+            return {**payload, "freshness": {
+                "source": "live_scan" if is_fresh else "saved_scan",
+                "as_of": datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
+                "status": "current" if is_fresh else ("stale" if not timestamp or time.time() - timestamp > 86400 else "saved"),
+            }}
+
+        payload = _read_cached_opportunities() if os.environ.get("VERCEL") else get_opportunities_data(force_refresh=False)
         if not payload:
             return JSONResponse({"error": "No published opportunities scan is available."}, status_code=503)
         timestamp = payload.get("scan_timestamp")

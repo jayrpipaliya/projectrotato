@@ -2,20 +2,25 @@ import importlib
 import json
 import os
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 
 import data_manager
+import durable_storage
 import gamma_tracker
 import indicators
 import market_publication
+import narrative_engine
 import opportunities_engine
 import options_engine
+import update_data
 
 
 class ForwardVolatilityTests(unittest.TestCase):
@@ -86,6 +91,47 @@ class ForwardVolatilityTests(unittest.TestCase):
             result = self.forward_pair(response)
         self.assertEqual(result.status_code, 409)
 
+    def test_paper_scenario_reprices_and_uses_intrinsic_at_expiry(self):
+        request = dict(side="call", spot=100, strike=100, iv=30, dte=30, spot_change=5,
+                       iv_change=0, elapsed=30)
+        result = self.api.api_options_scenario("SPY", self.api.PaperOptionScenario(**request))
+        self.assertEqual(result["scenario_value"], 5)
+        self.assertEqual(result["remaining_days"], 0)
+        request.update(spot_change=0, iv_change=0, elapsed=0)
+        unchanged = self.api.api_options_scenario("SPY", self.api.PaperOptionScenario(**request))
+        self.assertEqual(unchanged["change"], 0)
+
+    def test_ratio_study_reports_both_legs_and_events(self):
+        response = self.api.api_ratio("SPY_RSP")
+        study = response["study"]
+        self.assertEqual([leg["ticker"] for leg in study["legs"]], ["SPY", "RSP"])
+        self.assertEqual(study["horizon"], 20)
+        self.assertEqual(len(study["events"]), 3)
+        self.assertTrue(any(event["sample_size"] > 0 for event in study["events"]))
+
+    def test_provider_infinite_quotes_serialize_as_unavailable(self):
+        expiry = (pd.Timestamp.now().normalize() + pd.Timedelta(days=21)).date().isoformat()
+        quote = {"strike": 100.0, "bid": 2.0, "ask": 2.5, "volume": 10,
+                 "openInterest": 500, "impliedVolatility": 0.31, "lastPrice": 2.25}
+        chain = SimpleNamespace(calls=pd.DataFrame([quote]),
+                                puts=pd.DataFrame([{**quote, "bid": float("inf"), "ask": float("nan")}]))
+        ticker = SimpleNamespace(options=[expiry], fast_info=SimpleNamespace(last_price=100, previous_close=99),
+                                 option_chain=lambda _: chain)
+        options_engine.fetch_term_structure.clear()
+        self.addCleanup(options_engine.fetch_term_structure.clear)
+        with (
+            patch.object(options_engine.yf, "Ticker", return_value=ticker),
+            patch.object(options_engine, "compute_realized_volatilities", return_value={"HV_30_clean": 25, "HV_252": 25}),
+            patch.object(options_engine, "compare_iv_to_realized_volatility", return_value={}),
+            patch.object(options_engine, "analyze_smile_and_skew", return_value=None),
+        ):
+            response = self.api.api_options("SPY", None, None, None)
+        self.assertIn("term_chains", response, response)
+        self.assertEqual(response["term_chains"][0]["Call_Bid"], 2)
+        self.assertIsNone(response["term_chains"][0]["Put_Bid"])
+        self.assertIsNone(response["term_chains"][0]["Put_Ask"])
+        json.dumps(response, allow_nan=False)
+
     def test_strict_quote_inversion_rejects_out_of_range_prices(self):
         price = options_engine.black_scholes_price(100, 100, 0.1, 0.25)
         self.assertAlmostEqual(options_engine.implied_vol_solver(price, 100, 100, 0.1, strict=True), 0.25)
@@ -93,6 +139,62 @@ class ForwardVolatilityTests(unittest.TestCase):
 
 
 class VolatilityComparisonTests(unittest.TestCase):
+    def test_constant_maturity_interpolates_total_variance_without_extrapolating(self):
+        marks = options_engine.constant_maturity_iv([
+            {"Expiration": "2027-01-20", "DTE": 20, "ATM_IV": 20},
+            {"Expiration": "2027-02-09", "DTE": 40, "ATM_IV": 30},
+            {"Expiration": "2027-03-01", "DTE": 60, "ATM_IV": 35},
+        ])
+        self.assertAlmostEqual(marks["30"]["iv"], ((20**2 * 20 + 30**2 * 40) / 2 / 30)**0.5, places=2)
+        self.assertEqual(marks["60"]["iv"], 35)
+        self.assertNotIn("90", marks)
+
+    def test_scheduled_scan_records_session_iv_marks(self):
+        def scan(*, save, iv_marks):
+            self.assertFalse(save)
+            iv_marks["SPY"] = {"30": {"iv": 23.5}}
+            return {"scan_timestamp": 100, "scan_date": "2026-11-27"}
+
+        with tempfile.TemporaryDirectory() as tmp, (
+            patch.object(data_manager, "PROCESSED_DIR", tmp)
+        ), patch.object(opportunities_engine, "OPPORTUNITIES_FILE", Path(tmp) / "opportunities.json"), patch.object(
+            opportunities_engine, "scan_volatility_opportunities", side_effect=scan
+        ), patch.object(update_data.time, "time", return_value=100), patch.object(
+            gamma_tracker, "get_market_session_date", return_value="2026-11-27"
+        ), patch.object(durable_storage, "get_blob_token", return_value=None):
+            result = update_data.refresh_opportunities()
+            saved = json.loads((Path(tmp) / "iv_history" / "2026-11-27.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["iv_mark_tickers"], 1)
+        self.assertEqual(saved["marks"]["SPY"]["30"]["iv"], 23.5)
+
+    def test_cold_term_requests_share_provider_work_and_retry_an_empty_result(self):
+        expiry = (pd.Timestamp.now().normalize() + pd.Timedelta(days=21)).date().isoformat()
+        quote = {"strike": 100.0, "bid": 2.0, "ask": 2.5, "volume": 10, "openInterest": 500,
+                 "impliedVolatility": 0.31, "lastPrice": 2.25}
+        frame = pd.DataFrame([quote])
+        chain = SimpleNamespace(calls=frame, puts=frame)
+        ticker = SimpleNamespace(options=[], fast_info=SimpleNamespace(last_price=100, previous_close=99))
+        options_engine.fetch_term_structure.clear()
+        self.addCleanup(options_engine.fetch_term_structure.clear)
+        ready = Barrier(8)
+
+        def cold_request():
+            ready.wait(timeout=5)
+            return options_engine.fetch_term_structure("SPY")[0]
+
+        def option_chain(_):
+            time.sleep(0.05)
+            return chain
+
+        with patch.object(options_engine.yf, "Ticker", return_value=ticker):
+            self.assertTrue(options_engine.fetch_term_structure("SPY")[0].empty)
+            ticker.options = [expiry]
+            with patch.object(ticker, "option_chain", side_effect=option_chain, create=True) as provider:
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    requests = [executor.submit(cold_request) for _ in range(8)]
+                    self.assertTrue(all(len(request.result(timeout=5)) == 1 for request in requests))
+                provider.assert_called_once_with(expiry)
+
     def test_percentile_uses_realized_vol_and_preserves_alias(self):
         returns = pd.Series([(i % 11 - 5) * (i + 30) / 100_000 for i in range(300)])
         closes = 100 * (1 + returns).cumprod()
@@ -129,6 +231,34 @@ class VolatilityComparisonTests(unittest.TestCase):
 
 
 class GammaProvenanceTests(unittest.TestCase):
+    def test_one_sided_chain_has_no_zero_gamma_marker_in_history(self):
+        expiry = (pd.Timestamp.now().normalize() + pd.Timedelta(days=5)).date().isoformat()
+        calls = pd.DataFrame([{"strike": 100, "openInterest": 60_000, "volume": 9, "impliedVolatility": 0.2}])
+        ticker = SimpleNamespace(options=[expiry], fast_info=SimpleNamespace(last_price=100),
+                                 option_chain=lambda _: SimpleNamespace(calls=calls, puts=pd.DataFrame()))
+        with tempfile.TemporaryDirectory() as tmp, (
+            patch.object(gamma_tracker, "get_history_filepath", return_value=str(Path(tmp) / "legacy.json"))
+        ), patch.object(gamma_tracker, "get_blob_token", return_value=None), patch.object(
+            options_engine, "_GAMMA_PROFILE_CACHE", {}
+        ), patch.object(options_engine.yf, "Ticker", return_value=ticker), patch.object(
+            options_engine, "compare_iv_to_realized_volatility", return_value={}
+        ):
+            profile = options_engine.compute_gamma_exposure_profile("SPY", force_refresh=True)
+            self.assertGreater(profile["total_net_gex_billions"], 0)
+            self.assertEqual(profile["zero_gamma_status"], "insufficient_data")
+            self.assertIsNone(profile["zero_gamma_level"])
+            self.assertIsNone(profile["closest_zero_gamma_strike"])
+            self.assertTrue(gamma_tracker.record_gamma_snapshot("SPY", profile))
+            self.assertIsNone(gamma_tracker.compute_gamma_shift("SPY")["zero_gamma_current"])
+            self.assertEqual(gamma_tracker.generate_gamma_heatmap_matrix("SPY")["zero_gammas"], [None])
+            self.assertIsNone(gamma_tracker.get_historical_oi_migration("SPY")["zero_gamma"])
+
+    def test_zero_gamma_requires_a_sign_change(self):
+        solve = options_engine._nearest_gamma_crossing
+        self.assertIsNone(solve(lambda price: (price - 100) ** 2, 100))
+        self.assertIsNone(solve(lambda _: 0.0, 100))
+        self.assertAlmostEqual(solve(lambda price: (price - 81) * (price - 102.25), 100), 102.25, places=3)
+
     def test_concurrent_gamma_captures_preserve_both_tickers(self):
         profile = {"source": "yfinance_options_chain", "spot_price": 100, "call_wall": 105, "strikes": []}
         with tempfile.TemporaryDirectory() as tmp, (
@@ -201,6 +331,35 @@ class GammaProvenanceTests(unittest.TestCase):
 
 
 class MarketPublicationTests(unittest.TestCase):
+    def test_atomic_write_retries_windows_file_sharing_denials(self):
+        denied = PermissionError("Open reader")
+        denied.winerror = 32
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pointer.json"
+            path.write_bytes(b"old")
+            replace = os.replace
+
+            def replace_after_reader(source, target):
+                if attempt.call_count < 3:
+                    self.assertEqual(path.read_bytes(), b"old")
+                    raise denied
+                replace(source, target)
+
+            with patch.object(durable_storage, "sleep"), patch.object(
+                durable_storage.os, "replace", side_effect=replace_after_reader
+            ) as attempt:
+                durable_storage.write_atomic(path, b"new")
+            self.assertEqual(attempt.call_count, 3)
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_missing_sector_data_has_no_market_narrative(self):
+        with patch.object(narrative_engine, "load_ticker_data", return_value=pd.DataFrame()):
+            result = narrative_engine.analyze_market_narrative()
+        self.assertEqual(result["narrative_status"], "unavailable")
+        self.assertEqual(result["risk_level"], "Unavailable")
+        self.assertTrue(all(value is None for value in result["baskets_5d"].values()))
+
     @staticmethod
     def bars(dates, close):
         return pd.DataFrame({"Open": close, "High": close, "Low": close, "Close": close, "Volume": 100},
@@ -254,3 +413,30 @@ class MarketPublicationTests(unittest.TestCase):
                     market_publication.publish_market(runtime, {"spy_us_d.csv": b"new"}, {}, "2026-11-27", previous)
             self.assertEqual(cloud.call_args.kwargs["if_match"], '"old"')
             self.assertEqual(market_publication.read_publication(runtime)["snapshot_id"], previous["snapshot_id"])
+
+    def test_opportunities_refresh_runs_live_scan_and_reports_current_freshness(self):
+        with (
+            patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED": "1"}),
+            patch.object(data_manager, "PROCESSED_DIR", data_manager.PROCESSED_DIR),
+            patch("durable_storage.sync_cloud_to_local", return_value=0),
+            patch("shutil.copyfile"),
+        ):
+            api = importlib.import_module("api.index")
+
+        stale_ts = int(time.time()) - 100000
+        cached_payload = {"scan_timestamp": stale_ts, "scan_date": "2026-11-25 13:11:49", "opportunities": [{"ticker": "SPY"}]}
+        live_ts = int(time.time()) + 1
+        live_payload = {"scan_timestamp": live_ts, "scan_date": "2026-12-02 17:20:00", "opportunities": [{"ticker": "QQQ"}]}
+
+        with patch.object(opportunities_engine, "get_opportunities_data", return_value=cached_payload) as get_cached:
+            res_cached = api.api_opportunities(refresh=False)
+        get_cached.assert_called_once_with(force_refresh=False)
+        self.assertEqual(res_cached["freshness"]["status"], "stale")
+        self.assertEqual(res_cached["freshness"]["source"], "saved_scan")
+
+        with patch.object(opportunities_engine, "scan_volatility_opportunities", return_value=live_payload) as scan_live:
+            res_live = api.api_opportunities(refresh=True)
+        scan_live.assert_called_once_with()
+        self.assertEqual(res_live["freshness"]["status"], "current")
+        self.assertEqual(res_live["freshness"]["source"], "live_scan")
+        self.assertEqual(res_live["opportunities"], [{"ticker": "QQQ"}])

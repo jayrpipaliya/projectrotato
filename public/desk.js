@@ -107,7 +107,8 @@ function breadthCard([pair,title,subtitle]) {
     +meter+'<div class="breadth-status"><strong>'+safe(m.state)+'</strong><span class="overview-num '+tone(m.week)+'">5D '+signed(m.week)+'</span></div><p>'+safe(m.action)+'</p>');
 }
 function marketOverview() {
-  return overviewSection('Core Equities & Macro Benchmarks','Session closes and momentum',coreAssets.map((entry,i)=>overviewQuote(entry,i<3?'index':'macro')).join(''),'overview-quotes')
+  const notice=marketNarrativeNotice?'<p class="vol-source-note">'+safe(marketNarrativeNotice)+'</p>':'';
+  return notice+overviewSection('Core Equities & Macro Benchmarks','Session closes and momentum',coreAssets.map((entry,i)=>overviewQuote(entry,i<3?'index':'macro')).join(''),'overview-quotes')
     +overviewSection('The Magnificent 7','Momentum and technical signals',megaCaps.map(entry=>overviewQuote(entry,'mega')).join(''),'overview-quotes')
     +overviewSection('Quantitative Regime & Breadth Ratios','50-day z-score and relative momentum',breadthPairs.map(breadthCard).join(''),'overview-breadth');
 }
@@ -189,12 +190,18 @@ const gammaLevels = g => [
   ['Spot',g.spot_price,'var(--text)'],
   ['Call wall',g.call_wall,'var(--green)'],
   ['Put wall',g.put_wall,'var(--red)'],
-  ['Zero gamma',g.zero_gamma_level,'var(--amber)']
+  ['Zero gamma',reportedZeroGamma(g),'var(--amber)']
 ];
 function gammaSource(g) {
   if(g.source) return g.source;
   return Object.hasOwn(g,'timestamp')&&!Object.hasOwn(g,'current_iv')&&!Object.hasOwn(g,'iv_percentile')
     ? 'simulated_ohlcv' : 'legacy_unverified';
+}
+function reportedZeroGamma(g) {
+  const level=g.zero_gamma_level, status=g.zero_gamma_status;
+  if(!Number.isFinite(level)||level<=0||(status&&status!=='crossing_found')) return null;
+  if(!status&&level===g.spot_price&&gammaSource(g)!=='simulated_ohlcv') return null;
+  return level;
 }
 function gammaSourceLabel(g) {
   const source=gammaSource(g);
@@ -224,10 +231,16 @@ function gammaSummary(g) {
   const prev = previous&&gammaSource(g)==='yfinance_options_chain'&&gammaSource(previous)===gammaSource(g)?previous:null;
   const keys = ['spot_price','call_wall','put_wall','zero_gamma_level'];
   const levels = gammaLevels(g).map(([label,value,color],i)=>{
-    const distance = i ? signed(gammaDistance(value,g.spot_price)) : '';
+    const distance = i&&Number.isFinite(value) ? signed(gammaDistance(value,g.spot_price)) : '';
+    const priorValue=prev&&(i===3?reportedZeroGamma(prev):prev[keys[i]]);
+    const missingReason=i===3&&!Number.isFinite(value)
+      ? g.zero_gamma_status==='no_crossing'?'No crossing in modeled range'
+        : g.zero_gamma_status==='insufficient_data'?'Insufficient two-sided options data':'Unavailable'
+      : '';
     return '<div class="gamma-kpi"><small>'+label+'</small><strong>'+money(value)+'</strong>'
       +(distance?'<span class="gamma-distance" style="color:'+color+'">'+distance+' vs. spot</span>':'')
-      +(prev?'<small>Prev. '+money(prev[keys[i]])+'</small>':'')+'</div>';
+      +(missingReason?'<small>'+missingReason+'</small>':'')
+      +(Number.isFinite(priorValue)?'<small>Prev. '+money(priorValue)+'</small>':'')+'</div>';
   });
   const net = g.total_net_gex_billions;
   levels.push('<div class="gamma-kpi"><small>Estimated net GEX</small><strong class="'+tone(net)+'">'+gammaMoney(net,'B')+'</strong><small>'+safe(g.regime_short)+'</small>'
@@ -376,10 +389,7 @@ function volCurve(series, references, label, options={}) {
   ink+=series.filter(s=>s.scatter).flatMap(item=>item.points.filter(inRange).map(p=>dot(p,item))).join('');
   ink+=series.filter(s=>!s.scatter&&s.points.length).map(item=>{
     let path='M'+xy(item.points[0]);
-    item.points.slice(1).forEach((p,i)=>{
-      const prev=item.points[i], mid=(sx(prev.x)+sx(p.x))/2;
-      path+=term?'C'+mid+','+y(prev.y)+' '+mid+','+y(p.y)+' '+xy(p):'L'+xy(p);
-    });
+    item.points.slice(1).forEach(p=>{path+='L'+xy(p);});
     return '<path d="'+path+'" fill="none" stroke="'+item.color+'" stroke-width="2.3"/>'
       +(term?item.points.map(p=>dot(p,item)).join(''):'');
   }).join('');
@@ -387,12 +397,14 @@ function volCurve(series, references, label, options={}) {
   const gridLines=grid(y,ticks,v=>v.toFixed(1)+'%',true);
   const refs=finiteRefs.map((r,i)=>text(R-4,y(r.value)+(i%2?12:-5),r.label+' '+pct(r.value),'end',r.color)).join('');
   const spotText=Number.isFinite(spot)&&spot>0?text(sx(spot),T-5,'Spot '+money(spot),'middle'):'';
-  const step=Math.max(1,Math.ceil(core.length/8));
+  const dteStep=[1,2,5,10,15,30,60,90,120,180].find(n=>n>=Math.max(1,(high-low)/6))||180;
+  const firstDte=Math.ceil(low/dteStep)*dteStep;
+  const dteTicks=Array.from({length:Math.max(0,Math.floor((high-firstDte)/dteStep)+1)},(_,i)=>firstDte+i*dteStep);
   const tickStep=high-low<20?1:10;
   const firstTick=Math.ceil(low/tickStep)*tickStep;
   const strikeTicks=Array.from({length:Math.max(0,Math.floor((high-firstTick)/tickStep)+1)},(_,i)=>firstTick+i*tickStep);
   const xLabels=term
-    ?core.filter((p,i)=>i%step===0).map(p=>text(sx(p.x),B+12,p.label,'middle')+text(sx(p.x),B+24,p.dte+'D','middle')).join('')
+    ?(dteTicks.length?dteTicks:[core[0].dte]).map(day=>text(sx(day),B+17,day+'D','middle')).join('')
         :(strikeRange?strikeTicks:
       Array.from({length:5},(_,i)=>low+(high-low)*i/4)).map(v=>text(sx(v),B+17,'$'+Math.round(v),'middle')).join('');
   const legend=[...series.filter(s=>s.points.length),...finiteRefs];
@@ -433,7 +445,7 @@ function expirySelect(chains,id,label,value) {
 function termStructure(snapshot,baseline) {
   if(!snapshot) return card('Term structure','ATM IV by expiration',volUnavailable('Connect the options API to plot expiration IV.'));
   const rows=visibleChains(snapshot);
-  const points=rows.map((r,i)=>({x:i,y:r.ATM_IV,label:short(r.Expiration),dte:r.DTE,radius:r.Is_Benchmark?5:3.5,outline:true,
+  const points=rows.map(r=>({x:r.DTE,y:r.ATM_IV,label:short(r.Expiration),dte:r.DTE,radius:r.Is_Benchmark?5:3.5,outline:true,
     color:r.Spans_Earnings?'var(--amber)':r.Structure==='Contango'?'var(--green)':r.Structure==='Backwardation'?'var(--red)':'var(--iv)',
     detail:[r.Expiration+' · '+r.DTE+' DTE',termTenor(r)+(r.Spans_Earnings?' · Spans earnings':''),
       'ATM IV '+pct(r.ATM_IV)+' at '+money(r.ATM_Strike),'Slope '+signed(r.Slope_Front,' pp'),
@@ -444,7 +456,7 @@ function termStructure(snapshot,baseline) {
   const refs=[{label:'30D clean HV',value:baseline.clean,color:'var(--iv)',dash:'6 4'},{label:'1Y normal HV',value:baseline.annual,color:'var(--muted)',dash:'2 4'}];
   return card('Expiration maturity · DTE','ATM IV by expiration',
     volCurve([{label:'ATM implied volatility',color:'var(--text)',points}],refs,'ATM implied volatility by expiration',{term:true})
-    +'<p class="vol-chart-hint">Larger dots mark benchmark expirations. Ember marks an earnings event.</p>');
+    +'<p class="vol-chart-hint">Spacing reflects days to expiry. The benchmark view picks the highest-OI expiry in each tenor bucket. Ember marks an earnings event.</p>');
 }
 function smileCard(snapshot) {
   const title='Volatility Smile &amp; Skew';
@@ -537,6 +549,51 @@ function forwardDesk(snapshot, baseline) {
     +(notices.length?'<p class="vol-source-note">'+notices.map(safe).join(' · ')+'</p>':''),
     expirySelect(validFront,'vol-front','Short leg',front.Expiration)+expirySelect(later,'vol-back','Long leg',back.Expiration));
 }
+function paperScenario(snapshot) {
+  if(!snapshot) return card('Volatility research','Paper scenario',volUnavailable('Load an expiry chain to model a hypothetical option value.'));
+  const expiry=volSelection.expiry||snapshot.selected_expiration||snapshot.chains[0].Expiration;
+  const form='<form id="paper-option-form" class="controls research-controls">'
+    +expirySelect(snapshot.chains,'paper-expiry','Expiry',expiry)
+    +'<label>Option <select id="paper-side"><option value="call">ATM call</option><option value="put">ATM put</option></select></label>'
+    +'<label>Spot change % <input id="paper-spot" type="number" min="-50" max="50" step="0.5" value="0" required></label>'
+    +'<label>IV change pp <input id="paper-iv" type="number" min="-50" max="50" step="0.5" value="0" required></label>'
+    +'<label>Days elapsed <input id="paper-days" type="number" min="0" max="730" value="0" required></label>'
+    +'<button type="submit">Model value</button></form><p id="paper-option-result" role="status">Values are theoretical and shown per share.</p>';
+  return card('Volatility research','Paper scenario',form);
+}
+function bindPaperScenario() {
+  const form=byId('paper-option-form');
+  form?.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const result=byId('paper-option-result'), symbol=state.symbol, snapshot=optionSnapshots.get(symbol);
+    const chain=snapshot?.chains.find(row=>row.Expiration===byId('paper-expiry').value);
+    const side=byId('paper-side').value, isCall=side==='call';
+    const strike=isCall?chain?.ATM_Strike:chain?.Put_ATM_Strike;
+    const iv=isCall?chain?.Call_IV:chain?.Put_IV;
+    if(!Number.isFinite(strike)||!Number.isFinite(iv)||!(chain?.DTE>0)){
+      result.textContent='The selected contract has no usable strike or IV.';
+      return;
+    }
+    const button=form.querySelector('button');
+    button.disabled=true;
+    result.textContent='Modeling scenario…';
+    try{
+      const modeled=await readBackend('options/'+symbol+'/scenario',{body:{side,spot:snapshot.spot_price,strike,iv,dte:chain.DTE,
+        spot_change:Number(byId('paper-spot').value),iv_change:Number(byId('paper-iv').value),elapsed:Number(byId('paper-days').value)}});
+      result.textContent='At '+money(strike)+' strike, modeled value changes from '+money(modeled.initial_value)+' to '+money(modeled.scenario_value)
+        +' per share with spot '+money(modeled.spot)+', IV '+pct(modeled.iv)+' and '+modeled.remaining_days+' days remaining.';
+    }catch(error){result.textContent=error.message;}
+    finally{button.disabled=false;}
+  });
+}
+function maturityMarks(snapshot) {
+  if(!snapshot) return '';
+  const marks=snapshot.constant_maturity_iv||{};
+  return card('Matched maturities','Constant-maturity ATM IV','<div class="vol-metrics">'+[30,60,90].map(days=>{
+    const mark=marks[days];
+    return '<span title="'+(mark?safe(mark.lower_expiry+' to '+mark.upper_expiry):'No usable bracket')+'">'+days+' days <strong>'+pct(mark?.iv)+'</strong></span>';
+  }).join('')+'</div><p class="vol-chart-hint">Interpolated across expiries when available. Historical percentiles require a recorded series.</p>');
+}
 function volatilityPage(date) {
   const snapshot=optionSnapshots.get(state.symbol), baseline=volBaseline(snapshot);
   const header=hero(state.symbol+' / Options','Volatility Pricing','Compare implied volatility across strikes and expirations.',date,true);
@@ -544,10 +601,11 @@ function volatilityPage(date) {
     ?'<p class="vol-source-note" title="Options response retrieval time">'+safe(freshnessLabel(snapshot.freshness))+(snapshot.freshness?.fetched_at?' · '+safe(new Date(snapshot.freshness.fetched_at).toLocaleTimeString()):'')+'</p>'
     :'<p class="vol-source-note">Expiration analytics load from the original dashboard API. Saved IV and realized volatility remain available while it is offline.</p>';
   return header+volControls()+fallback+volKpis(snapshot,baseline)+'<div class="vol-panels">'
-    +termStructure(snapshot,baseline)+smileCard(snapshot)+termMatrix(snapshot)+forwardDesk(snapshot,baseline)
+    +termStructure(snapshot,baseline)+maturityMarks(snapshot)+smileCard(snapshot)+termMatrix(snapshot)+forwardDesk(snapshot,baseline)+paperScenario(snapshot)
     +'<div class="grid vol-realized">'+volChart()+'<div class="stack in">'+volStats(true)+'</div></div></div>';
 }
 function bindVolatility() {
+  bindPaperScenario();
   const watchSelect=(id,fn)=>byId(id)?.addEventListener('change',event=>{fn(event.target.value);render();byId(id)?.focus({preventScroll:true});});
   watchSelect('vol-symbol',symbol=>{resetVolSelections();state.symbol=symbol;state.gammaDate='';});
   watchSelect('vol-expiry',value=>{volSelection.expiry=value;});
@@ -556,6 +614,30 @@ function bindVolatility() {
   byId('vol-refresh')?.addEventListener('click',()=>loadPageData(true));
 }
 
+const opportunitySortLabels={discount:'Lowest IV / HV ratio',inversion:'Most negative term spread',percentile:'Lowest IV vs. RV percentile',
+  liquidity:'Highest expiry open interest',score:'Highest screen score'};
+function opportunityExplanation(o, rank) {
+  const components=Object.entries(o.score_components||{}).map(([label,value])=>'<span>'+safe(label)+' <strong>'+signed(value,' pts')+'</strong></span>').join('');
+  const age=timestamp=>{
+    if(!timestamp) return 'unavailable';
+    const minutes=Math.floor((Date.now()-Date.parse(timestamp))/60000);
+    if(!Number.isFinite(minutes)||minutes<0) return 'unavailable';
+    return minutes<60?minutes+'m ago':minutes<1440?Math.floor(minutes/60)+'h ago':Math.floor(minutes/1440)+'d ago';
+  };
+  const quotes=['call','put'].map(side=>{
+    const quote=o.atm_quotes?.[side];
+    if(!quote) return '<p>ATM '+side+' quote details unavailable for this scan.</p>';
+    return '<p>ATM '+side+' '+money(quote.strike)+' · spread '+pct(quote.spread_pct)+' · contract OI '+contracts(quote.open_interest)+' · quote age '+age(quote.quote_at)
+      +' · last trade '+age(quote.last_trade_at)+'</p>';
+  }).join('');
+  const catalyst=o.next_earnings
+    ? (o.spans_earnings?'Includes earnings on ':'Earnings after this expiry on ')+o.next_earnings
+    : o.spans_earnings?'Includes earnings. Exact date unavailable.':'No earnings date in this scan.';
+  return '<div class="research-detail"><p><strong>Displayed rank '+rank+'</strong> · '+safe(opportunitySortLabels[oppsSelection.sort])
+    +' · screen score '+(Number.isFinite(o.edge_score)?o.edge_score.toFixed(1):'—')+'</p>'
+    +(components?'<div class="vol-metrics">'+components+'</div>':'<p>Score contributions are unavailable in this saved scan.</p>')
+    +quotes+'<p>'+safe(catalyst)+'</p></div>';
+}
 function opportunitiesPage() {
   const payload = remoteOpportunities || data.opportunities;
   const description='Compare implied volatility across expirations with recent and historical realized volatility.';
@@ -572,6 +654,11 @@ function opportunitiesPage() {
   }
 
   const opps = payload.opportunities;
+  const cyclesByTicker=new Map();
+  opps.forEach(row=>{
+    if(!cyclesByTicker.has(row.ticker)) cyclesByTicker.set(row.ticker,new Set());
+    cyclesByTicker.get(row.ticker).add(row.expiration);
+  });
   const frontPercentile = o => o.front_iv_vs_rv_percentile ?? o.front_iv_percentile ?? o.iv_percentile;
   const contractPercentile = o => Object.hasOwn(o,'contract_iv_vs_rv_percentile')
     ? o.contract_iv_vs_rv_percentile : o.contract_iv_percentile ?? o.iv_percentile;
@@ -598,6 +685,8 @@ function opportunitiesPage() {
     });
   } else if (oppsSelection.sort === 'liquidity') {
     filtered.sort((a,b) => b.total_oi - a.total_oi);
+  } else if (oppsSelection.sort === 'score') {
+    filtered.sort((a,b) => (b.edge_score??-Infinity)-(a.edge_score??-Infinity)||a.ratio_clean-b.ratio_clean);
   }
 
   const cards = payload.actionable_cards || {};
@@ -670,6 +759,7 @@ function opportunitiesPage() {
     + '<option value="inversion" '+(oppsSelection.sort==='inversion'?'selected':'')+'>Deepest Term Inversion (Lowest Back - Front IV)</option>'
     + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest IV vs. RV Percentile</option>'
     + '<option value="liquidity" '+(oppsSelection.sort==='liquidity'?'selected':'')+'>Highest Open Interest (Liquidity)</option>'
+    + '<option value="score" '+(oppsSelection.sort==='score'?'selected':'')+'>Highest Screen Score</option>'
     + '</select></label>';
 
   const tickerSelect = '<label>Underlying <select id="opp-ticker">'
@@ -691,7 +781,7 @@ function opportunitiesPage() {
     + '</div>'
     + '</div>';
 
-  const rows = filtered.map(o => {
+  const rows = filtered.map((o,index) => {
     const vrpColor = o.vrp_clean < 0 ? 'var(--green)' : 'var(--red)';
     const ratioColor = o.ratio_clean <= 0.88 ? 'var(--green)' : o.ratio_clean < 1.0 ? '#38bdf8' : o.ratio_clean <= 1.05 ? 'var(--amber)' : 'var(--muted)';
     const discPct = Math.round((1.0 - o.ratio_clean) * 100);
@@ -721,7 +811,8 @@ function opportunitiesPage() {
                           o.opportunity_type === 'low_vol' ? '#a855f7' : '#eab308';
 
     return '<tr id="opp-row-'+o.ticker+'-'+o.expiration+'" data-ticker="'+o.ticker+'" data-exp="'+o.expiration+'">'
-      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+o.ticker+'</td>'
+      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+safe(o.ticker)
+      +(cyclesByTicker.get(o.ticker).size>1?'<br><small class="muted" title="Same underlying appears across these expiries">'+cyclesByTicker.get(o.ticker).size+' expiries</small>':'')+'</td>'
       + '<td style="text-align:right;">'+money(o.spot_price)+'</td>'
       + '<td style="text-align:center;"><span style="background:'+tenorBadgeBg+';color:'+tenorBadgeCol+';font-size:10px;padding:2px 6px;border-radius:4px;font-weight:600;">'+o.horizon+'</span></td>'
       + '<td style="text-align:center;font-weight:600;">'+o.expiration+' <small style="color:var(--muted)">('+o.dte+'d)</small></td>'
@@ -733,6 +824,7 @@ function opportunitiesPage() {
       + '<td style="text-align:center;"><strong class="vol-regime-text">'+pct(contractPercentile(o))+'</strong><br><small style="color:var(--muted)">Front '+pct(frontPercentile(o))+'</small></td>'
       + '<td style="text-align:left;font-size:11px;max-width:320px;white-space:normal;color:#cbd5e1;"><span style="background:'+typeBadgeBg+';color:'+typeBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;display:inline-block;margin-bottom:3px;">'+safe(typeBadge)+'</span><br><span style="color:var(--green);font-weight:600;">'+safe(percentileDetail||o.recommended_strategy)+'</span></td>'
       + '<td style="text-align:right;font-family:var(--mono);">'+contracts(o.total_oi)+'</td>'
+      + '<td><button type="button" data-opp-explain="'+(index+1)+'" aria-expanded="false">Why this ranked</button></td>'
       + '</tr>';
   }).join('');
 
@@ -748,7 +840,8 @@ function opportunitiesPage() {
     '<th scope="col" style="text-align:center;">IV / HV Ratio</th>',
     '<th scope="col" style="text-align:center;">IV vs. RV Percentile</th>',
     '<th scope="col" style="text-align:left;">Play Type & Strategy</th>',
-    '<th scope="col" style="text-align:right;">Open Interest</th>'
+    '<th scope="col" style="text-align:right;">Expiry Open Interest</th>',
+    '<th scope="col">Details</th>'
   ].join('');
 
   const tableCard = card(
@@ -758,7 +851,7 @@ function opportunitiesPage() {
     + '<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Opportunities table" style="max-height:550px;">'
     + '<table class="gamma-table vol-matrix">'
     + '<thead><tr>' + tableHeaders + '</tr></thead>'
-    + '<tbody>' + (rows || '<tr><td colspan="12" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
+    + '<tbody>' + (rows || '<tr><td colspan="13" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
     + '</table></div>'
     + '<div class="vol-chart-hint" style="margin-top:12px;line-height:1.5;">'
     + '<b>How to read the comparisons</b><br>'
@@ -778,6 +871,24 @@ function opportunitiesPage() {
 }
 
 function bindOpportunities() {
+  document.querySelector('.vol-matrix')?.addEventListener('click',event=>{
+    const button=event.target.closest('[data-opp-explain]');
+    if(!button) return;
+    const row=button.closest('tr'), payload=remoteOpportunities||data.opportunities;
+    const alreadyOpen=button.getAttribute('aria-expanded')==='true';
+    const table=row.closest('table');
+    table.querySelector('.research-detail-row')?.remove();
+    table.querySelector('[data-opp-explain][aria-expanded="true"]')?.setAttribute('aria-expanded','false');
+    if(alreadyOpen) return;
+    const match=payload.opportunities.find(o=>o.ticker===row.dataset.ticker&&o.expiration===row.dataset.exp);
+    if(!match) return;
+    const details=row.parentNode.insertRow(row.sectionRowIndex+1);
+    details.className='research-detail-row';
+    const cell=details.insertCell();
+    cell.colSpan=row.cells.length;
+    cell.innerHTML=opportunityExplanation(match,Number(button.dataset.oppExplain));
+    button.setAttribute('aria-expanded','true');
+  });
   document.querySelectorAll('.opp-kpi-clickable').forEach(kpi => {
     kpi.addEventListener('click', () => {
       const targetType = kpi.dataset.oppTarget;
@@ -875,8 +986,16 @@ function bindOpportunities() {
     oppsSelection.ticker = e.target.value;
     render();
   });
-  byId('opps-refresh')?.addEventListener('click', () => {
-    loadPageData(true);
+  byId('opps-refresh')?.addEventListener('click', e => {
+    const btn=e.currentTarget;
+    btn.disabled=true;
+    btn.textContent='Scanning…';
+    Promise.resolve(loadPageData(true)).finally(() => {
+      if (btn.isConnected) {
+        btn.disabled=false;
+        btn.textContent='Refresh Scan';
+      }
+    });
   });
   byId('opps-retry')?.addEventListener('click', () => {
     backendRequests.delete('opportunities');
@@ -923,7 +1042,7 @@ function gammaChart(g, strikes) {
     const tick='<line x1="'+at+'" x2="'+at+'" y1="'+B+'" y2="'+(B+4)+'" stroke="var(--muted)"/>';
     return tick+(i%labelStep===0?'<text x="'+at+'" y="292" text-anchor="middle">$'+strike+'</text>':'');
   }).join('');
-  const legend=gammaLevels(g).map(([label,,color])=>'<span><i style="background:'+color+'"></i>'+label+'</span>').join('');
+  const legend=gammaLevels(g).filter(([,value])=>Number.isFinite(value)).map(([label,,color])=>'<span><i style="background:'+color+'"></i>'+label+'</span>').join('');
   return card('Strike profile','Gamma Exposure',ranges
     +plotFrame('Gamma exposure by strike. Use the arrow keys to inspect strikes.',grid(y,ticks,v=>oi?Math.round(v/1000)+'K':v.toFixed(0)+'M',false),marks,labels,true)
     +'<div class="chart-note"><span>'+rows.length+' strikes · '+(oi?countLabel:'Estimated GEX in USD millions')+'</span><div class="gamma-legend">'+legend+'</div></div>',toggles,'gamma-plot in');
@@ -932,7 +1051,7 @@ function gammaBreakdown(g, strikes) {
   const closest=target=>Number.isFinite(target)&&target>0 ? strikes.reduce((a,b)=>Math.abs(a.strike-target)<=Math.abs(b.strike-target)?a:b).strike : null;
   const tags = new Map();
   const tag = (row,label) => { if(!tags.has(row)) tags.set(row,label); };
-  for(const [label,target] of [[ 'Call wall',g.call_wall],['Put wall',g.put_wall],['Zero flip',closest(g.zero_gamma_level)],['ATM spot',closest(g.spot_price)]]) {
+  for(const [label,target] of [[ 'Call wall',g.call_wall],['Put wall',g.put_wall],['Zero flip',closest(reportedZeroGamma(g))],['ATM spot',closest(g.spot_price)]]) {
     if(Number.isFinite(target)&&target>0) tag(target,label);
   }
   const byRank = [
@@ -999,7 +1118,7 @@ function heatmap() {
 }
 function gammaStats(g) {
   return card('Estimated exposure','Gamma levels',g ? '<div class="big '+tone(g.total_net_gex_billions)+'">'+signed(g.total_net_gex_billions,'B')+'</div><p>'+safe(g.regime_short)+' · estimated net gamma exposure</p>'
-    +stat('Call wall',money(g.call_wall),'up')+stat('Zero gamma',money(g.zero_gamma_level),'amber')+stat('Put wall',money(g.put_wall),'down')+stat('Snapshot',safe(g.date))+stat('Source',safe(gammaSourceLabel(g))) : '<p>No saved gamma snapshot for '+state.symbol+'.</p>');
+    +stat('Call wall',money(g.call_wall),'up')+stat('Zero gamma',money(reportedZeroGamma(g)),'amber')+stat('Put wall',money(g.put_wall),'down')+stat('Snapshot',safe(g.date))+stat('Source',safe(gammaSourceLabel(g))) : '<p>No saved gamma snapshot for '+state.symbol+'.</p>');
 }
 function volStats(expanded) {
   const rows=priceRows(), r=returns(rows), g=latest(), h30=hv(r.slice(-30));
@@ -1101,8 +1220,51 @@ function biasInspector(item,items) {
     return '<article class="bias-layer '+(points>0?'up':points<0?'down':'muted')+'"><div><strong>'+safe(layer.layer)+'</strong><span>'+direction+'</span><b>'+biasPoints(points)+' pts</b></div><p>'+safe(layer.detail)+'</p></article>';
   }).join('');
   const match=edge.sample_size>0?safe(edge.rule_name)+' · '+edge.sample_size+' historical matches':'No historical matches for this setup';
-  return card(item.ticker+' · '+safe(item.bias_label),'Confirmation Layer Inspector','<div class="bias-layers">'+layers+'</div><p class="bias-match">'+match+'</p>',
+  const signals=['Structural Trend','Value / Extension Zone','Realized Volatility'].map(label=>{
+    const layer=item.checklist.find(entry=>entry.layer===label);
+    return {label, points:layer?.points||0};
+  });
+  const mixed=signals.some(row=>row.points>0)&&signals.some(row=>row.points<0);
+  const comparison=signals.map(row=>safe(row.label)+' '+safe(biasPoints(row.points))).join(' · ');
+  return card(item.ticker+' · '+safe(item.bias_label),'Confirmation Layer Inspector','<div class="bias-layers">'+layers+'</div><p class="bias-match">'+match+'</p>'
+    +'<p class="vol-chart-hint">'+(mixed?'Signals disagree · ':'')+comparison+'</p>'+historicalComparison(edge)+biasStudyPanel(item),
     '<label>Asset <select id="bias-asset">'+options+'</select></label>','bias-inspector');
+}
+
+const biasStudies=new Map();
+function selectedBiasItem() {
+  const items=remoteBias.get(biasSelection.scope);
+  return items?.find(item=>item.ticker===biasSelection.ticker)||items?.[0];
+}
+function biasStudyKey(item) {
+  return item.ticker+'/'+item.metrics.date;
+}
+async function loadBiasStudy() {
+  const item=selectedBiasItem();
+  if(!item) return;
+  const key=biasStudyKey(item);
+  if(biasStudies.has(key)) return;
+  biasStudies.set(key,{loading:true});
+  try{
+    const study=await readBackend('confluence/'+item.ticker+'/study');
+    biasStudies.set(key,study.as_of===item.metrics.date?study:{error:'Score study and dashboard dates differ.'});
+  }catch(error){biasStudies.set(key,{error:error.message});}
+  const selected=selectedBiasItem();
+  if(route()==='bias'&&selected&&biasStudyKey(selected)===key) render();
+}
+function biasStudyPanel(item) {
+  const study=biasStudies.get(biasStudyKey(item));
+  if(!study||study.loading||study.error) return '<div class="research-detail"><strong>What changed the score?</strong><p>'
+    +safe(study?.error||(selectedBiasItem()?'Loading score study…':'Connect the API to compare past scores.'))+'</p></div>';
+  const changes=study.changes.map(row=>'<li>'+safe(row.layer)+' '+biasPoints(row.previous)+' → '+biasPoints(row.current)+'</li>').join('');
+  const bands=study.bands.map(row=>'<tr><th scope="row">'+safe(row.label)+'</th><td>'+contracts(row.sample_size)+'</td><td>'
+    +pct(row.positive_rate)+'</td><td>'+signed(row.median_return)+'</td></tr>').join('');
+  return '<div class="research-detail"><strong>What changed the score?</strong><p>'
+    +(study.previous_as_of?safe(study.previous_as_of)+' → '+safe(study.as_of)+' · '+biasPoints(study.score_change)+' pts':'Prior session unavailable.')
+    +'</p>'+(changes?'<ul>'+changes+'</ul>':'<p>No layer scored differently.</p>')
+    +'<details><summary>20-session outcomes by score band</summary><p>Five-year study using data through each sampled close. Baseline on the same sampled dates '
+    +pct(study.baseline.positive_rate)+' positive.</p><table class="gamma-table"><thead><tr><th>Band</th><th>Samples</th><th>Positive</th><th>Median</th></tr></thead><tbody>'
+    +bands+'</tbody></table></details></div>';
 }
 function biasPage() {
   const source=data.bias;
@@ -1124,6 +1286,7 @@ const flowBaskets = [
 ];
 const mag7Palette=['#f4f5fa','#518fff','#a96aff','#ff5ab4','#00d7e8','#a5ea4b','#ff9951'];
 const mutedMag7 = new Set();
+let mag7Relative=false;
 const flowChange = value => '<span class="'+tone(value)+'">'+signed(value)+'</span>';
 function flowTable(title,subtitle,tickers,mega=false) {
   const headings=['Ticker','Price','1D','5D','20D',...(mega?['vs. 20 EMA']:[]),'vs. 50 EMA','RSI','RVOL',
@@ -1157,19 +1320,47 @@ function basketVelocity() {
 }
 function normalizedFlow() {
   const tickers=data.bias.groups.mag7.filter(t=>data.prices[t]?.length>=60);
-  const series=tickers.map((ticker,i)=>({ticker,color:mag7Palette[i],prices:new Map(remoteReturns.has(ticker)?remoteReturns.get(ticker).slice(-100).map(r=>[r.date,r.close]):data.prices[ticker].slice(-100).map(r=>[r[0],r[4]]))}));
-  const sessions=[...(series[0]?.prices.keys()||[])].filter(date=>series.every(s=>s.prices.has(date))).slice(-60);
+  const pricesFor=ticker=>new Map(remoteReturns.has(ticker)?remoteReturns.get(ticker).slice(-100).map(r=>[r.date,r.close]):data.prices[ticker].slice(-100).map(r=>[r[0],r[4]]));
+  const series=tickers.map((ticker,i)=>({ticker,label:ticker,color:mag7Palette[i],prices:pricesFor(ticker)}));
+  const benchmark=pricesFor('QQQ');
+  const common=[...(series[0]?.prices.keys()||[])].filter(date=>series.every(s=>s.prices.has(date)));
+  const sessions=common.filter(date=>!mag7Relative||benchmark.has(date)).slice(-60);
   if(sessions.length<2) return card('Price performance','Normalized Returns','<p>Not enough shared sessions to plot returns.</p>');
-  const visible=series.filter(s=>!mutedMag7.has(s.ticker)).map(s=>({...s,values:sessions.map(date=>(s.prices.get(date)/s.prices.get(sessions[0])-1)*100)}));
-  const selector=series.map(s=>'<button data-flow-series="'+s.ticker+'" aria-pressed="'+!mutedMag7.has(s.ticker)+'"><i style="background:'+s.color+'" aria-hidden="true"></i>'+s.ticker+'</button>').join('');
+  const benchmarkWealth=date=>mag7Relative?benchmark.get(date)/benchmark.get(sessions[0]):1;
+  const scaled=series.map(s=>({...s,values:sessions.map(date=>(s.prices.get(date)/s.prices.get(sessions[0])/benchmarkWealth(date)-1)*100)}));
+  const equal={ticker:'MAG7',label:'Equal weight',color:'var(--amber)',
+    values:sessions.map((_,i)=>scaled.reduce((sum,s)=>sum+s.values[i],0)/scaled.length)};
+  const all=[...scaled,equal];
+  const visible=all.filter(s=>!mutedMag7.has(s.ticker));
+  const selector='<button type="button" id="mag7-relative" aria-pressed="'+mag7Relative+'">Relative to QQQ</button>'
+    +all.map(s=>'<button data-flow-series="'+s.ticker+'" aria-pressed="'+!mutedMag7.has(s.ticker)+'"><i style="background:'+s.color+'" aria-hidden="true"></i>'+s.label+'</button>').join('');
   if(!visible.length) return card('Price performance','Normalized Returns','<p>Select a ticker to show its return.</p>',selector,'flow-normalized');
   const {y,ticks}=scale([0,...visible.flatMap(s=>s.values)]), x=i=>L+(R-L)*i/(sessions.length-1);
   const lines=visible.map(s=>'<path class="flow-series" data-series-path="'+s.ticker+'" d="'+line(s.values,x,y)+'" fill="none" stroke="'+s.color+'" stroke-width="2" vector-effect="non-scaling-stroke"/>').join('');
   const baseline='<line x1="'+L+'" x2="'+R+'" y1="'+y(0)+'" y2="'+y(0)+'" stroke="var(--muted)" opacity=".48"/>';
-  hoverSeries={size:sessions.length,x,y:i=>y(visible[0].values[i]),text:i=>sessions[i]+'<br>'+visible.map(s=>s.ticker+' '+signed(s.values[i])).join('<br>')};
-  return card(sessions.length+' shared trading sessions','Normalized Returns',
+  hoverSeries={size:sessions.length,x,y:i=>y(visible[0].values[i]),text:i=>sessions[i]+'<br>'+visible.map(s=>s.label+' '+signed(s.values[i])).join('<br>')};
+  return card(sessions.length+' shared trading sessions',mag7Relative?'Returns Relative to QQQ':'Normalized Returns',
     plotFrame('Normalized returns. Use left and right arrows to inspect a session.',grid(y,ticks,pct,false),baseline+lines,axis(sessions,x,short),true)
-    +'<div class="chart-note">Each ticker starts at 0% on '+short(sessions[0])+'</div>',selector,'flow-normalized');
+    +'<div class="chart-note">Starts at 0% on '+short(sessions[0])+' · Group starts with equal allocations</div>',selector,'flow-normalized')
+    +mag7Dispersion(common,series);
+}
+function mag7Dispersion(common,series) {
+  const lookback=20;
+  const start=Math.max(lookback,common.length-60);
+  const dates=common.slice(start);
+  if(series.length<2||dates.length<2) return '';
+  const values=dates.map((date,i)=>{
+    const past=common[start+i-lookback];
+    const returns=series.map(s=>100*(s.prices.get(date)/s.prices.get(past)-1));
+    const average=returns.reduce((sum,n)=>sum+n,0)/returns.length;
+    return Math.sqrt(returns.reduce((sum,n)=>sum+(n-average)**2,0)/(returns.length-1));
+  });
+  const {y,ticks}=scale([0,...values]);
+  const x=i=>L+(R-L)*i/(dates.length-1);
+  return card('Cross-sectional standard deviation of 20-session returns','Rolling Dispersion',
+    plotFrame('Rolling dispersion across the Magnificent 7',grid(y,ticks,n=>n.toFixed(1)+' pp',false),
+      '<path d="'+line(values,x,y)+'" stroke="var(--amber)" fill="none" stroke-width="2"/>',axis(dates,x,short))
+    +'<div class="chart-note">Latest '+values.at(-1).toFixed(2)+' pp · Includes all displayed group constituents</div>');
 }
 function flowPage(mega) {
   const date=marketSession||data.prices.SPY.at(-1)[0];
@@ -1219,13 +1410,25 @@ const trendSeries=[
   {key:'e50',label:'50 EMA',color:'#9d8df0'},
   {key:'e200',label:'200 EMA',color:'var(--iv)'}
 ];
+function historicalComparison(edge) {
+  const comparison=edge?.comparison;
+  if(!comparison) return '';
+  const {analogue,baseline,horizon}=comparison;
+  const lift=Number.isFinite(analogue.positive_rate)&&Number.isFinite(baseline.positive_rate)
+    ? analogue.positive_rate-baseline.positive_rate : NaN;
+  return '<div class="research-detail"><strong>'+horizon+'-session comparison</strong><p>Share of positive underlying returns, using non-overlapping samples.</p>'
+    +'<div class="vol-metrics"><span>Analogue <strong>'+pct(analogue.positive_rate)+'</strong> · '+contracts(analogue.sample_size)+' samples</span>'
+    +'<span>Baseline <strong>'+pct(baseline.positive_rate)+'</strong> · '+contracts(baseline.sample_size)+' samples</span>'
+    +'<span>Difference <strong>'+signed(lift,' pp')+'</strong></span><span>Median analogue <strong>'+signed(analogue.median_return)
+    +'</strong></span><span>Median baseline <strong>'+signed(baseline.median_return)+'</strong></span></div></div>';
+}
 function explorerEdge(m) {
   const edge=m?.edge_match;
   if(!edge) return card('Historical odds','Historical Analogue Match','<p>Historical diagnostics are unavailable for this ticker.</p>');
-  const stats=[['5D win rate',pct(edge.win_rate_5d)],['20D win rate',pct(edge.win_rate_20d)],['60D win rate',pct(edge.win_rate_60d)],
+  const stats=[['5D positive',pct(edge.win_rate_5d)],['20D positive',pct(edge.win_rate_20d)],['60D positive',pct(edge.win_rate_60d)],
     ['Median 20D return',signed(edge.median_return_20d)],['Median max adverse excursion',signed(edge.max_adverse_excursion)]];
-  return card('Historical odds','Historical Analogue Match','<p>'+safe(edge.rule_name)+' · '+contracts(edge.sample_size)+' historical matches</p>'
-    +'<div class="vol-metrics">'+stats.map(([k,v])=>'<span>'+k+' <strong>'+v+'</strong></span>').join('')+'</div>');
+  return card('Historical outcomes','Historical Analogue Match','<p>'+safe(edge.rule_name)+' · '+contracts(edge.sample_size)+' historical matches</p>'
+    +'<div class="vol-metrics">'+stats.map(([k,v])=>'<span>'+k+' <strong>'+(edge.sample_size>=5?v:'—')+'</strong></span>').join('')+'</div>'+historicalComparison(edge));
 }
 function explorerTrend(all) {
   const limit={'1Y':252,'2Y':504,'5Y':1260,'All':all.length}[explorerSelection.horizon];
@@ -1311,6 +1514,18 @@ function ratioRows(pair) {
     return {date,close:value,e20,e50,upper:e50+envelope,lower:e50-envelope};
   }).slice(-500);
 }
+const ratioStudies=new Map();
+function ratioStudy(pair) {
+  const study=ratioStudies.get(pair);
+  if(!study) return '';
+  const legs=study.legs.map(leg=>'<span>'+safe(leg.ticker)+' <strong>'+signed(leg.return_5d)+'</strong> 5D · <strong>'
+    +signed(leg.return_20d)+'</strong> 20D</span>').join('');
+  const outcomes=study.events.map(row=>'<tr><th scope="row">'+safe(row.label)+'</th><td>'+contracts(row.sample_size)+'</td><td>'
+    +pct(row.positive_rate)+'</td><td>'+signed(row.median_return)+'</td></tr>').join('');
+  return card(pair,'Leg Returns and Historical Setups','<div class="vol-metrics">'+legs+'</div>'
+    +'<table class="gamma-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
+    +'<tbody>'+outcomes+'</tbody></table><p class="vol-chart-hint">'+study.horizon+' sessions after each non-overlapping event.</p>');
+}
 function ratioPage() {
   const pair=ratioSelection.pair, rows=remoteRatios.get(pair)||ratioRows(pair);
   const series=[
@@ -1334,7 +1549,8 @@ function ratioPage() {
   const summary=breadthPairs.find(([key])=>key===pair);
   return head+'<div class="grid rotation-grid in">'+card('500-session view',pair+' ratio',
     plotFrame('Price ratio, moving averages and two-sigma bands. Use the arrow keys to inspect sessions.',grid(y,ticks,fmt,false),chartPaths(rows,series,x,y),axis(rows,x,row=>short(row.date)),true)
-    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions</span>'+chartKey(series)+'</div>',picker,'rotation-chart')+breadthCard(summary)+'</div>';
+    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions</span>'+chartKey(series)+'</div>',picker,'rotation-chart')+breadthCard(summary)+'</div>'
+    +ratioStudy(pair);
 }
 
 function developerPage() {
@@ -1504,9 +1720,11 @@ async function readBackend(path, {allowPayloadError=false,body}={}) {
   if(!value||(value.error&&!allowPayloadError)) throw new Error(value?.error||'Empty response.');
   return value;
 }
+let marketNarrativeNotice='';
 function applyMarketResponse(payload) {
   const market=payload.market_data;
   if(!market||!payload.benchmarks) throw new Error('Invalid market overview response.');
+  marketNarrativeNotice=market.narrative_status==='unavailable'?market.narrative_title:'';
   const assets={...payload.benchmarks,...market.macro_assets,...market.mag7,...market.sectors};
   for(const [ticker,m] of Object.entries(assets)){
     if(!data.overview.assets[ticker]||!Number.isFinite(m?.close)) continue;
@@ -1562,7 +1780,7 @@ async function hydrateView(page,symbol,force) {
   if(page==='overview'||page==='sector'||page==='mag7'){
     applyMarketResponse(await readBackend('market-data'));
     if(page==='mag7'){
-      await Promise.allSettled(data.bias.groups.mag7.map(async ticker=>{
+      await Promise.allSettled([...data.bias.groups.mag7,'QQQ'].map(async ticker=>{
         const p=await readBackend('ticker/'+ticker+'?horizon=1%20Year');
         remoteReturns.set(ticker,unpackTimeSeries(p,{close:'close'}));
       }));
@@ -1583,6 +1801,7 @@ async function hydrateView(page,symbol,force) {
     const pair=ratioSelection.pair;
     const payload=await readBackend('ratio/'+pair.replace('/','_'));
     remoteRatios.set(pair,unpackTimeSeries(payload,{close:'close',e20:'ema20',e50:'ema50',upper:'upper2',lower:'lower2'}));
+    if(payload.study) ratioStudies.set(pair,payload.study);
   }
   if(page==='charts'){
     const horizon=explorerSelection.horizon, ohlc=explorerSelection.view==='OHLC detail';
@@ -1639,7 +1858,7 @@ async function hydrateView(page,symbol,force) {
     }
   }
   if(page==='opportunities'){
-    const p=await readBackend('opportunities');
+    const p=await readBackend('opportunities'+(force?'?refresh=true':''));
     if(!p||!Array.isArray(p.opportunities)) throw new Error('No opportunities returned.');
     remoteOpportunities=p;
   }
@@ -1750,9 +1969,17 @@ function render() {
   });
   bindChart();
   if(page==='gamma') animateGammaMarkers(previousMarkers);
-  if(page==='mag7') bindFlowEmphasis();
+  if(page==='mag7'){
+    bindFlowEmphasis();
+    byId('mag7-relative')?.addEventListener('click',()=>{
+      mag7Relative=!mag7Relative;
+      render();
+      byId('mag7-relative')?.focus({preventScroll:true});
+    });
+  }
   if(page==='volatility'){bindVolatility();bindVolStudyTips();void loadForwardPair();}
   if(page==='opportunities') bindOpportunities();
+  if(page==='bias') void loadBiasStudy();
   byId('explorer-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('explorer-symbol')?.focus({preventScroll:true});});
   byId('rotation-pair')?.addEventListener('change',e=>{ratioSelection.pair=e.target.value;render();byId('rotation-pair')?.focus({preventScroll:true});});
   byId('bias-asset')?.addEventListener('change',e=>{biasSelection.ticker=e.target.value;render();byId('bias-asset')?.focus({preventScroll:true});});
