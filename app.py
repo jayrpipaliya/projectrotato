@@ -99,6 +99,15 @@ def history(ticker: str):
     return {"ticker": ticker, "rows": rows}
 
 
+def is_ui_sync_request(request: Request):
+    if request.headers.get("x-preview-sync") != "1":
+        return False
+    origin = request.headers.get("origin")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+    return bool(host and origin in {f"{scheme}://{host}", f"https://{host}", f"http://{host}"})
+
+
 def authorized_refresh(request: Request):
     secret = os.environ.get("CRON_SECRET")
     provided = request.headers.get("authorization", "")
@@ -114,18 +123,28 @@ def authorized_refresh(request: Request):
 
 @app.post("/api/preview/sync-csv")
 def sync_csv(request: Request):
-    if not authorized_refresh(request):
+    if not (is_ui_sync_request(request) or authorized_refresh(request)):
         return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
     legacy._CACHE.clear()
     return {"message": "Saved market data reloaded."}
 
 
 @app.get("/api/cron/market-refresh", include_in_schema=False)
-@app.post("/api/preview/sync-yfinance")
 @app.post("/api/sync-data", include_in_schema=False)
-def sync_yfinance(request: Request):
+def sync_yfinance_cron(request: Request):
     if not authorized_refresh(request):
         return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    return _run_market_refresh()
+
+
+@app.post("/api/preview/sync-yfinance")
+def sync_yfinance(request: Request):
+    if not (is_ui_sync_request(request) or authorized_refresh(request)):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    return _run_market_refresh()
+
+
+def _run_market_refresh():
     from update_data import refresh_dashboard
     try:
         summary = refresh_dashboard()

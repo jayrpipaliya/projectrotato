@@ -2159,8 +2159,10 @@ ambientMotion.addEventListener('change',renderAmbientChart);
 
 renderAmbientChart();
 const syncStatus=byId('sync-status'), syncButtons=[byId('sync-yfinance'),byId('sync-csv')];
+let resumedAfterSync=false;
 try {
   syncStatus.textContent=sessionStorage.getItem('double-edge-sync-result')||'';
+  resumedAfterSync=Boolean(syncStatus.textContent);
   sessionStorage.removeItem('double-edge-sync-result');
   const priorSymbol=sessionStorage.getItem('double-edge-sync-symbol');
   sessionStorage.removeItem('double-edge-sync-symbol');
@@ -2200,9 +2202,30 @@ async function syncPreview(source) {
 }
 syncButtons[0].addEventListener('click',()=>syncPreview('yfinance'));
 syncButtons[1].addEventListener('click',()=>syncPreview('csv'));
-if(!['127.0.0.1','localhost','[::1]'].includes(location.hostname)){
-  syncButtons.forEach(button=>button.hidden=true);
-  syncStatus.textContent='Market data refreshes on the server schedule.';
+async function syncOnStartup() {
+  if(location.protocol==='file:'||resumedAfterSync) return;
+  syncButtons.forEach(button=>button.disabled=true);
+  const results=[];
+  for(const [source,label] of [['yfinance','yfinance'],['csv','CSV']]){
+    syncStatus.textContent='Startup sync · '+label+'…';
+    try {
+      results.push(await requestPreviewSync(source));
+    } catch {
+      results.push({ok:false,message:label+' sync could not reach the preview server.'});
+    }
+  }
+  syncStatus.textContent=results.map(result=>result.message).join(' ');
+  syncButtons.forEach(button=>button.disabled=false);
+  if(results.some(result=>result.ok)){
+    backendRequests.clear();
+    const key=dataKey();
+    const pending=pendingPageLoads.get(key);
+    if(pending){
+      await pending;
+      backendRequests.delete(key);
+    }
+    void loadPageData();
+  }
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden) void loadPageData();});
 setInterval(()=>{if(!document.hidden) void loadPageData();},60000);
@@ -2258,6 +2281,7 @@ function playStartup() {
 
 render();
 playStartup();
+void syncOnStartup();
 
 
 
