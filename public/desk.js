@@ -1585,10 +1585,10 @@ function ratioStudy(pair) {
   const legs=study.legs.map(leg=>'<span>'+safe(leg.ticker)+' <strong>'+signed(leg.return_5d)+'</strong> 5D · <strong>'
     +signed(leg.return_20d)+'</strong> 20D</span>').join('');
   const outcomes=study.events.map(row=>'<tr><th scope="row">'+safe(row.label)+'</th><td>'+contracts(row.sample_size)+'</td><td>'
-    +pct(row.positive_rate)+'</td><td>'+signed(row.median_return)+'</td></tr>').join('');
+    +pct(row.positive_rate)+'</td><td class="'+tone(row.median_return)+'">'+signed(row.median_return)+'</td></tr>').join('');
   return card(pair,'Leg Returns and Historical Setups','<div class="vol-metrics">'+legs+'</div>'
-    +'<table class="gamma-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
-    +'<tbody>'+outcomes+'</tbody></table><p class="vol-chart-hint">'+study.horizon+' sessions after each non-overlapping event.</p>');
+    +'<table class="gamma-table ratio-study-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
+    +'<tbody>'+outcomes+'</tbody></table><p class="vol-chart-hint">'+study.horizon+' sessions after each non-overlapping event.</p>','','wide in');
 }
 function ratioPage() {
   const pair=ratioSelection.pair, rows=remoteRatios.get(pair)||ratioRows(pair);
@@ -1611,9 +1611,22 @@ function ratioPage() {
       +'<br>Lower '+fmt(row.lower)+' · Upper '+fmt(row.upper);
   }};
   const summary=breadthPairs.find(([key])=>key===pair);
+  const latestRow=rows.at(-1)||{};
+  const emaDist=Number.isFinite(latestRow.close)&&Number.isFinite(latestRow.e50)&&latestRow.e50?((latestRow.close/latestRow.e50-1)*100):NaN;
+  const bandSpan=Number.isFinite(latestRow.upper)&&Number.isFinite(latestRow.lower)?(latestRow.upper-latestRow.lower):NaN;
+  const bandPct=Number.isFinite(bandSpan)&&bandSpan>0?((latestRow.close-latestRow.lower)/bandSpan*100):NaN;
+  const levelsCard=card(pair,'Technical Levels',
+    stat('Current ratio',fmt(latestRow.close))
+    +stat('20-day EMA',fmt(latestRow.e20))
+    +stat('50-day EMA',fmt(latestRow.e50),Number.isFinite(emaDist)?tone(emaDist):'')
+    +stat('vs. 50-day EMA',Number.isFinite(emaDist)?signed(emaDist):'—',Number.isFinite(emaDist)?tone(emaDist):'')
+    +stat('+2σ upper band',fmt(latestRow.upper),'down')
+    +stat('−2σ lower band',fmt(latestRow.lower),'up')
+    +stat('2σ band position',Number.isFinite(bandPct)?pct(bandPct):'—','amber'));
   return head+'<div class="grid rotation-grid in">'+card('500-session view',pair+' ratio',
     plotFrame('Price ratio, moving averages and two-sigma bands. Use the arrow keys to inspect sessions.',grid(y,ticks,fmt,false),chartPaths(rows,series,x,y),axis(rows,x,row=>short(row.date)),true)
-    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions</span>'+chartKey(series)+'</div>',picker,'rotation-chart')+breadthCard(summary)+'</div>'
+    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions</span>'+chartKey(series)+'</div>',picker,'rotation-chart')
+    +'<div class="stack rotation-side">'+breadthCard(summary)+levelsCard+'</div></div>'
     +ratioStudy(pair);
 }
 

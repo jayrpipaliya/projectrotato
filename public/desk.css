@@ -476,6 +476,13 @@ dialog,.tooltip{background:var(--control)}
 .opp-exp-matrix-row td{background:rgba(15,23,34,0.55);border-bottom-color:rgba(148,163,184,0.14)}
 .opp-exp-matrix-row td:first-child{padding-left:18px;color:var(--muted);font-weight:500}
 .opp-exp-matrix-row.is-selected-exp td:first-child{color:var(--amber)}
+.rotation-grid{align-items:stretch}
+.rotation-side{display:flex;flex-direction:column;gap:13px;height:100%}
+.rotation-side>.card:last-child{flex:1;display:flex;flex-direction:column}
+.ratio-study-table th:first-child,.ratio-study-table td:first-child{text-align:left}
+.ratio-study-table thead tr:first-child th:first-child{text-align:left}
+.ratio-study-table thead tr:first-child th:not(:first-child){text-align:right}
+.ratio-study-table tbody th{font-weight:500;color:var(--text)}
 
 
 /* Developer Profile Desk */
