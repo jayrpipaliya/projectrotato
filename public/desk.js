@@ -9,6 +9,8 @@ const safe = v => String(v ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':
 const names = {SPY:'S&P 500',QQQ:'Nasdaq 100',IWM:'Russell 2000',NVDA:'NVIDIA',DIA:'Dow Jones',RSP:'S&P 500 Equal Weight',GLD:'Gold',TLT:'Long Treasuries',SMH:'Semiconductors'};
 const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',developer:'Developer Profile'};
 const oppsSelection = {horizon:'All', regime:'All', sort:'discount', ticker:'All'};
+const selectedExpiryByTicker = new Map();
+const expandedOppTickers = new Set();
 let remoteOpportunities = null;
 const state = {symbol:'SPY', range:63, priceMode:'Candles', ema:true, vol:30, gammaMode:'Net GEX', gammaRange:'Relevant', gammaTable:'Relevant only', gammaDate:''};
 const W=800,H=301,L=10,R=730,T=19,B=272;
@@ -766,6 +768,12 @@ function opportunitiesPage() {
     + tickers.map(t => '<option value="'+t+'" '+(oppsSelection.ticker===t?'selected':'')+'>'+(t==='All'?'All Underlyings':t)+'</option>').join('')
     + '</select></label>';
 
+  const groupedByTicker = new Map();
+  filtered.forEach(o => {
+    if (!groupedByTicker.has(o.ticker)) groupedByTicker.set(o.ticker, []);
+    groupedByTicker.get(o.ticker).push(o);
+  });
+
   const toolbar = '<div class="vol-toolbar controls" style="margin-bottom:12px;display:flex;flex-direction:column;gap:10px;">'
     + '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">'
     + '<span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">Strategy Regime:</span>'
@@ -777,11 +785,11 @@ function opportunitiesPage() {
     + tickerSelect
     + sortSelect
     + '<button id="opps-refresh">Refresh Scan</button>'
-    + '<span class="muted" style="margin-left:auto;font-size:12px;">'+safe(freshnessLabel(payload.freshness,payload.scan_date))+' · Showing '+filtered.length+' opportunities</span>'
+    + '<span class="muted" style="margin-left:auto;font-size:12px;">'+safe(freshnessLabel(payload.freshness,payload.scan_date))+' · Showing '+groupedByTicker.size+' tickers ('+filtered.length+' contracts)</span>'
     + '</div>'
     + '</div>';
 
-  const rows = filtered.map((o,index) => {
+  const renderOpportunityRow = (o, rankIndex, { contracts = [o], isSubRow = false, isSelectedExp = false, isExpanded = false } = {}) => {
     const vrpColor = o.vrp_clean < 0 ? 'var(--green)' : 'var(--red)';
     const ratioColor = o.ratio_clean <= 0.88 ? 'var(--green)' : o.ratio_clean < 1.0 ? '#38bdf8' : o.ratio_clean <= 1.05 ? 'var(--amber)' : 'var(--muted)';
     const discPct = Math.round((1.0 - o.ratio_clean) * 100);
@@ -810,12 +818,28 @@ function opportunitiesPage() {
                           o.opportunity_type === 'relative_discount' ? '#38bdf8' :
                           o.opportunity_type === 'low_vol' ? '#a855f7' : '#eab308';
 
-    return '<tr id="opp-row-'+o.ticker+'-'+o.expiration+'" data-ticker="'+o.ticker+'" data-exp="'+o.expiration+'">'
-      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+safe(o.ticker)
-      +(cyclesByTicker.get(o.ticker).size>1?'<br><small class="muted" title="Same underlying appears across these expiries">'+cyclesByTicker.get(o.ticker).size+' expiries</small>':'')+'</td>'
+    const tickerCell = isSubRow
+      ? '↳ '+safe(o.expiration)
+      : safe(o.ticker)+(contracts.length>1
+          ? '<br><button type="button" class="opp-expand-btn" data-opp-expand="'+safe(o.ticker)+'" aria-expanded="'+isExpanded+'" title="Show or hide all matching expiries for '+safe(o.ticker)+'">'+contracts.length+' expiries '+(isExpanded?'▴':'▾')+'</button>'
+          : '');
+
+    let expCell = o.expiration+' <small style="color:var(--muted)">('+o.dte+'d)</small>';
+    if (!isSubRow && contracts.length > 1) {
+      const byExpiry = [...contracts].sort((a,b) => a.expiration.localeCompare(b.expiration));
+      expCell = '<select class="opp-exp-select" data-ticker="'+safe(o.ticker)+'" aria-label="Select expiration for '+safe(o.ticker)+'">'
+        + byExpiry.map(c => '<option value="'+safe(c.expiration)+'" '+(c.expiration===o.expiration?'selected':'')+'>'+safe(c.expiration)+' ('+c.dte+'d) · '+pct(c.atm_iv)+' · '+c.ratio_clean+'×</option>').join('')
+        + '</select>';
+    }
+
+    const rowId = isSubRow ? 'opp-row-'+o.ticker+'-'+o.expiration : 'opp-row-'+o.ticker;
+    const rowClass = isSubRow ? ' class="opp-exp-matrix-row'+(isSelectedExp?' is-selected-exp':'')+'"' : '';
+
+    return '<tr id="'+safe(rowId)+'"'+rowClass+' data-ticker="'+safe(o.ticker)+'" data-exp="'+safe(o.expiration)+'">'
+      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+tickerCell+'</td>'
       + '<td style="text-align:right;">'+money(o.spot_price)+'</td>'
       + '<td style="text-align:center;"><span style="background:'+tenorBadgeBg+';color:'+tenorBadgeCol+';font-size:10px;padding:2px 6px;border-radius:4px;font-weight:600;">'+o.horizon+'</span></td>'
-      + '<td style="text-align:center;font-weight:600;">'+o.expiration+' <small style="color:var(--muted)">('+o.dte+'d)</small></td>'
+      + '<td style="text-align:center;font-weight:600;">'+expCell+'</td>'
       + '<td style="text-align:right;font-weight:700;color:var(--text);font-size:13px;">'+pct(o.atm_iv)+'</td>'
       + '<td style="text-align:center;">'+(o.front_iv != null ? pct(o.front_iv) : '—')+(o.front_dte != null ? ' <small style="color:var(--muted)">('+o.front_dte+'d)</small>' : '')+'<br><span style="background:'+termBadgeBg+';color:'+termBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;">'+termBadgeText+'</span></td>'
       + '<td style="text-align:right;">'+pct(o.clean_hv)+'<br><small style="color:var(--muted)">1Y: '+pct(o.hv_1y)+'</small></td>'
@@ -823,9 +847,29 @@ function opportunitiesPage() {
       + '<td style="text-align:center;"><strong style="color:'+ratioColor+';">'+o.ratio_clean+'×</strong><br><span style="background:'+badgeBg+';color:'+badgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;">'+badgeText+'</span></td>'
       + '<td style="text-align:center;"><strong class="vol-regime-text">'+pct(contractPercentile(o))+'</strong><br><small style="color:var(--muted)">Front '+pct(frontPercentile(o))+'</small></td>'
       + '<td style="text-align:left;font-size:11px;max-width:320px;white-space:normal;color:#cbd5e1;"><span style="background:'+typeBadgeBg+';color:'+typeBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;display:inline-block;margin-bottom:3px;">'+safe(typeBadge)+'</span><br><span style="color:var(--green);font-weight:600;">'+safe(percentileDetail||o.recommended_strategy)+'</span></td>'
-      + '<td style="text-align:right;font-family:var(--mono);">'+contracts(o.total_oi)+'</td>'
-      + '<td><button type="button" data-opp-explain="'+(index+1)+'" aria-expanded="false">Why this ranked</button></td>'
+      + '<td style="text-align:right;font-family:var(--mono);">'+contractsFormat(o.total_oi)+'</td>'
+      + '<td><button type="button" data-opp-explain="'+rankIndex+'" aria-expanded="false">Why this ranked</button></td>'
       + '</tr>';
+  };
+  const contractsFormat = contracts;
+
+  let rankCounter = 0;
+  const rows = Array.from(groupedByTicker.entries()).map(([ticker, list]) => {
+    rankCounter += 1;
+    const chosenExp = selectedExpiryByTicker.get(ticker);
+    const active = list.find(c => c.expiration === chosenExp) || list[0];
+    if (active) selectedExpiryByTicker.set(ticker, active.expiration);
+    const isExpanded = list.length > 1 && expandedOppTickers.has(ticker);
+    let html = renderOpportunityRow(active, rankCounter, { contracts: list, isExpanded });
+    if (isExpanded) {
+      const subContracts = [...list].sort((a,b) => a.expiration.localeCompare(b.expiration));
+      html += subContracts.map(c => renderOpportunityRow(c, rankCounter, {
+        contracts: list,
+        isSubRow: true,
+        isSelectedExp: c.expiration === active.expiration
+      })).join('');
+    }
+    return html;
   }).join('');
 
   const tableHeaders = [
@@ -933,16 +977,17 @@ function bindOpportunities() {
           oppsSelection.regime = 'All';
         }
 
+        if (exp) selectedExpiryByTicker.set(ticker, exp);
         render();
 
         // Scroll directly to the target row and flash highlight
         setTimeout(() => {
           let row = null;
           if (exp) {
-            row = byId('opp-row-' + ticker + '-' + exp);
+            row = byId('opp-row-' + ticker + '-' + exp) || byId('opp-row-' + ticker);
           }
           if (!row) {
-            row = document.querySelector('tr[data-ticker="' + ticker + '"]');
+            row = byId('opp-row-' + ticker) || document.querySelector('tr[data-ticker="' + ticker + '"]');
           }
           if (row) {
             document.querySelectorAll('.opp-row-highlight').forEach(el => el.classList.remove('opp-row-highlight'));
@@ -985,6 +1030,25 @@ function bindOpportunities() {
   byId('opp-ticker')?.addEventListener('change', e => {
     oppsSelection.ticker = e.target.value;
     render();
+  });
+  document.querySelectorAll('.opp-exp-select').forEach(sel => {
+    sel.addEventListener('change', e => {
+      const ticker = sel.dataset.ticker;
+      if (!ticker) return;
+      selectedExpiryByTicker.set(ticker, e.target.value);
+      render();
+      document.querySelector('.opp-exp-select[data-ticker="' + ticker + '"]')?.focus({preventScroll:true});
+    });
+  });
+  document.querySelectorAll('[data-opp-expand]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ticker = btn.dataset.oppExpand;
+      if (!ticker) return;
+      if (expandedOppTickers.has(ticker)) expandedOppTickers.delete(ticker);
+      else expandedOppTickers.add(ticker);
+      render();
+      document.querySelector('[data-opp-expand="' + ticker + '"]')?.focus({preventScroll:true});
+    });
   });
   byId('opps-refresh')?.addEventListener('click', e => {
     const btn=e.currentTarget;
@@ -1738,6 +1802,27 @@ function applyMarketResponse(payload) {
   }
   Object.assign(remoteSparks,payload.sparklines||{});
   if(expiryPattern.test(payload.last_market_session||'')) setMarketSession(payload.last_market_session);
+  saveCachedSnapshot({
+    last_market_session: marketSession || payload.last_market_session || '',
+    overview: data.overview,
+    sparklines: remoteSparks,
+  });
+}
+const SNAPSHOT_CACHE_KEY='double-edge-saved-snapshot-v1';
+function readCachedSnapshot() {
+  try {
+    const raw=localStorage.getItem(SNAPSHOT_CACHE_KEY);
+    return raw?JSON.parse(raw):null;
+  } catch {
+    return null;
+  }
+}
+function saveCachedSnapshot(patch) {
+  try {
+    const current=readCachedSnapshot()||{};
+    const next={...current,...patch,saved_at:Date.now()};
+    localStorage.setItem(SNAPSHOT_CACHE_KEY,JSON.stringify(next));
+  } catch {}
 }
 const remoteSparks={};
 let marketSession='';
@@ -1745,11 +1830,41 @@ try {
   marketSession=sessionStorage.getItem('double-edge-market-session')||'';
 } catch {}
 function setMarketSession(date) {
-  if(expiryPattern.test(date||'')) {
+  if(expiryPattern.test(date||'')&&(!marketSession||date>=marketSession)) {
     marketSession=date;
     try { sessionStorage.setItem('double-edge-market-session',date); } catch {}
   }
 }
+(function hydrateCachedSnapshot() {
+  const cached=readCachedSnapshot();
+  if(!cached) return;
+  const bundledDate=data.prices?.SPY?.at(-1)?.[0]||'';
+  if(expiryPattern.test(cached.last_market_session||'')&&cached.last_market_session>=bundledDate){
+    if(cached.overview?.assets) Object.assign(data.overview.assets,cached.overview.assets);
+    if(cached.overview?.ratios) Object.assign(data.overview.ratios,cached.overview.ratios);
+    if(cached.sparklines) Object.assign(remoteSparks,cached.sparklines);
+    setMarketSession(cached.last_market_session);
+  }
+  if(cached.gamma&&typeof cached.gamma==='object'){
+    for(const [sym,rows] of Object.entries(cached.gamma)){
+      if(Array.isArray(rows)&&rows.length){
+        const existingLast=data.gamma?.[sym]?.at(-1)?.date||'';
+        const cachedLast=rows.at(-1)?.date||'';
+        if(cachedLast>=existingLast) data.gamma[sym]=rows;
+      }
+    }
+  }
+  if(Array.isArray(cached.bias_assets)&&cached.bias_assets.length){
+    const existingDate=data.bias?.assets?.[0]?.metrics?.date||'';
+    const cachedDate=cached.bias_assets[0]?.metrics?.date||'';
+    if(cachedDate>=existingDate) remoteBias.set('core',cached.bias_assets);
+  }
+  if(cached.opportunities&&Array.isArray(cached.opportunities.opportunities)){
+    const existingScan=data.opportunities?.scan_date||'';
+    const cachedScan=cached.opportunities.scan_date||'';
+    if(cachedScan>=existingScan) remoteOpportunities=cached.opportunities;
+  }
+})();
 function unpackTimeSeries(payload, fields) {
   if(!Array.isArray(payload.dates)) throw new Error('No dated series returned.');
   const rows=payload.dates.map((date,index)=>Object.fromEntries([['date',date],...Object.entries(fields).map(([key,field])=>[key,payload[field]?.[index]])]))
@@ -1794,6 +1909,7 @@ async function hydrateView(page,symbol,force) {
       ...item,checklist:item.checklist.map(layer=>({...layer,points:Number(layer.points)||0}))
     }));
     remoteBias.set(scope,validItems);
+    if(scope==='core'&&validItems.length) saveCachedSnapshot({bias_assets:validItems});
     const sessionDate=validItems.find(it=>expiryPattern.test(it?.metrics?.date||''))?.metrics?.date;
     if(sessionDate) setMarketSession(sessionDate);
   }
@@ -1846,6 +1962,7 @@ async function hydrateView(page,symbol,force) {
     }
 
     if(route()===page&&symbol===state.symbol&&(force?state.gammaDate===requestedSession:!state.gammaDate)) state.gammaDate='live';
+    saveCachedSnapshot({gamma:{...(readCachedSnapshot()?.gamma||{}),[symbol]:data.gamma[symbol]}});
   }
   if(page==='volatility'){
     const expiry=volSelection.expiry;
@@ -1861,6 +1978,7 @@ async function hydrateView(page,symbol,force) {
     const p=await readBackend('opportunities'+(force?'?refresh=true':''));
     if(!p||!Array.isArray(p.opportunities)) throw new Error('No opportunities returned.');
     remoteOpportunities=p;
+    saveCachedSnapshot({opportunities:p});
   }
 }
 function updateBackendNotice(message) {
@@ -2203,7 +2321,8 @@ async function syncPreview(source) {
 syncButtons[0].addEventListener('click',()=>syncPreview('yfinance'));
 syncButtons[1].addEventListener('click',()=>syncPreview('csv'));
 async function syncOnStartup() {
-  if(location.protocol==='file:'||resumedAfterSync) return;
+  const isLocalPreview=['127.0.0.1','localhost','::1','[::1]'].includes(location.hostname);
+  if(!isLocalPreview||location.protocol==='file:'||resumedAfterSync) return;
   syncButtons.forEach(button=>button.disabled=true);
   const results=[];
   for(const [source,label] of [['yfinance','yfinance'],['csv','CSV']]){

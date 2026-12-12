@@ -381,6 +381,23 @@ class MarketPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             data_manager.validate_daily_bars(data_manager.extract_yahoo_bars(week, "SPY"), pd.Timestamp("2026-11-30"))
 
+    def test_validate_daily_bars_clamps_ulp_rounding_and_rejects_invalid_ohlcv(self):
+        rounded = pd.DataFrame({
+            "Date": pd.to_datetime(["2026-11-25"]),
+            "Open": [100.0],
+            "High": [100.0 * (1 - 1e-15)],
+            "Low": [100.0 * (1 + 1e-15)],
+            "Close": [100.0],
+            "Volume": [100],
+        })
+        validated = data_manager.validate_daily_bars(rounded, pd.Timestamp("2026-11-25"))
+        self.assertGreaterEqual(validated["High"].iloc[0], validated["Close"].iloc[0])
+        self.assertLessEqual(validated["Low"].iloc[0], validated["Close"].iloc[0])
+
+        invalid = rounded.assign(High=[99.0])
+        with self.assertRaisesRegex(ValueError, "invalid OHLCV"):
+            data_manager.validate_daily_bars(invalid, pd.Timestamp("2026-11-25"))
+
     def test_adjustment_revision_requires_full_rebuild_and_failed_gap_keeps_version(self):
         dates = ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27"]
         with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
@@ -440,3 +457,41 @@ class MarketPublicationTests(unittest.TestCase):
         self.assertEqual(res_live["freshness"]["status"], "current")
         self.assertEqual(res_live["freshness"]["source"], "live_scan")
         self.assertEqual(res_live["opportunities"], [{"ticker": "QQQ"}])
+
+    def test_update_public_snapshot_replaces_stale_prices_and_overview(self):
+        import update_data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            public_dir = Path(tmp) / "public"
+            public_dir.mkdir()
+            stale = {
+                "prices": {"SPY": [["2026-11-13", 100.0, 101.0, 99.0, 100.5, 1000.0]]},
+                "gamma": {},
+                "overview": {"assets": {"SPY": {"close": 100.5}}, "ratios": {}},
+                "bias": {"groups": {"indexes": ["SPY"]}, "assets": []},
+                "splitHistory": True,
+                "opportunities": {},
+            }
+            (public_dir / "snapshot.js").write_text("window.deskSnapshot = " + json.dumps(stale) + ";", encoding="utf-8")
+            bars = pd.DataFrame({
+                "Date": pd.to_datetime(["2026-12-03", "2026-12-04"]),
+                "Open": [720.0, 730.0],
+                "High": [725.0, 735.0],
+                "Low": [718.0, 728.0],
+                "Close": [722.0, 734.0],
+                "Volume": [1000000.0, 1200000.0],
+            })
+            fake_narrative = {"macro_assets": {}, "mag7": {}, "sectors": {}, "ratios": {}}
+            with (
+                patch.object(data_manager, "PROCESSED_DIR", tmp),
+                patch.object(data_manager, "current_publication", return_value={"assets": {"SPY": {"source": "yfinance", "as_of": "2026-12-04"}}}),
+                patch.object(data_manager, "load_ticker_data", return_value=bars),
+                patch("narrative_engine.analyze_market_narrative", return_value=fake_narrative),
+                patch("indicators.compute_all_metrics", return_value={"close": 734.0, "date": "2026-12-04", "drawdown_ath": -1.0, "pct_1d": 1.66, "pct_5d": 2.0, "pct_20d": 3.0, "tech_status": "Bullish"}),
+                patch("confluence_engine.compute_all_confluences", return_value=[]),
+            ):
+                self.assertTrue(update_data.update_public_snapshot(public_dir))
+            updated = json.loads((public_dir / "snapshot.js").read_text(encoding="utf-8").split("window.deskSnapshot = ", 1)[1].rstrip(";"))
+            self.assertEqual(updated["prices"]["SPY"][-1][0], "2026-12-04")
+            self.assertEqual(updated["overview"]["assets"]["SPY"]["close"], 734.0)
+            self.assertEqual(updated["overview"]["assets"]["SPY"]["freshness"]["as_of"], "2026-12-04")

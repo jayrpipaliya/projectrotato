@@ -63,14 +63,14 @@ def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session
 
 
 def restore_market(runtime: Path, *, force=False):
-    """Refresh the local snapshot at most once per worker per minute."""
+    """Refresh the local snapshot at most once per worker every 15 minutes."""
     if not get_blob_token():
         return
     with _restore_lock:
         now = time.monotonic()
         if not force and now < _restore_checks.get(runtime, 0):
             return
-        _restore_checks[runtime] = now + 60
+        _restore_checks[runtime] = now + 900
         try:
             pointer = next((row for row in blob_list(_manifest_key) if row.get("pathname") == _manifest_key), None)
             if not pointer:

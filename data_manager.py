@@ -171,11 +171,16 @@ def validate_daily_bars(bars, completed_session, first_session=None):
     if len(expected.difference(actual)) or len(actual.difference(calendar.sessions_in_range(actual[0], completed_session))):
         raise ValueError("Provider history has missing or unexpected market sessions")
     values = bars[PRICE_COLUMNS]
+    bar_max = values[["Open", "Low", "Close"]].max(axis=1)
+    bar_min = values[["Open", "High", "Close"]].min(axis=1)
+    ohlc_tol = 1e-12
     if (not np.isfinite(values.to_numpy()).all() or (values["Volume"] < 0).any()
             or (values[PRICE_COLUMNS[:4]] <= 0).any().any()
-            or (values["High"] < values[["Open", "Low", "Close"]].max(axis=1)).any()
-            or (values["Low"] > values[["Open", "High", "Close"]].min(axis=1)).any()):
+            or (values["High"] < bar_max * (1 - ohlc_tol)).any()
+            or (values["Low"] > bar_min * (1 + ohlc_tol)).any()):
         raise ValueError("Provider history contains invalid OHLCV bars")
+    bars["High"] = np.maximum(bars["High"], bar_max)
+    bars["Low"] = np.minimum(bars["Low"], bar_min)
     return bars
 
 

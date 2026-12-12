@@ -163,7 +163,7 @@ def restore_auxiliary(runtime_dir: Path, prefix: str):
         now = monotonic()
         if now < _restore_checks.get(prefix, 0):
             return
-        _restore_checks[prefix] = now + 60
+        _restore_checks[prefix] = now + 900
     for row in blob_list(prefix):
         name = row.get("pathname", "")
         if name != "opportunities.json" and not re.fullmatch(r"gamma/[A-Z0-9.\-]{1,15}/\d{4}-\d{2}-\d{2}\.json", name):

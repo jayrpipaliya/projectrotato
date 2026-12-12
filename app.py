@@ -34,6 +34,14 @@ for filename in ('gamma_history.json', 'opportunities.json', 'spy_rsp.csv', 'qqq
     source, target = ROOT / 'processed_data' / filename, runtime / filename
     if source.is_file() and (not target.exists() or source.stat().st_mtime > target.stat().st_mtime):
         shutil.copyfile(source, target)
+bundled_pub = read_publication(ROOT / 'processed_data')
+runtime_pub = read_publication(runtime)
+if bundled_pub and (not runtime_pub or bundled_pub.get('published_at', '') > runtime_pub.get('published_at', '')):
+    bundled_ver_dir = ROOT / 'processed_data' / 'market_versions' / bundled_pub['snapshot_id']
+    runtime_ver_dir = runtime / 'market_versions' / bundled_pub['snapshot_id']
+    if bundled_ver_dir.is_dir():
+        shutil.copytree(bundled_ver_dir, runtime_ver_dir, dirs_exist_ok=True)
+        shutil.copyfile(ROOT / 'processed_data' / 'market_current.json', runtime / 'market_current.json')
 data_manager.PROCESSED_DIR = str(runtime)
 
 # Restore persisted updates from durable cloud storage (Vercel Blob) on cold start
@@ -125,8 +133,29 @@ def authorized_refresh(request: Request):
 def sync_csv(request: Request):
     if not (is_ui_sync_request(request) or authorized_refresh(request)):
         return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    from update_data import update_public_snapshot
+
     legacy._CACHE.clear()
-    return {"message": "Saved market data reloaded."}
+    # If raw_csv has newer bars than the current publication, clear stale publication pointer so CSVs take effect.
+    pub = read_publication(runtime)
+    raw_spy = raw_writable / "spy_us_d.csv"
+    if pub and raw_spy.is_file():
+        try:
+            import pandas as pd
+            raw_df = pd.read_csv(raw_spy, usecols=["Date"])
+            raw_last = str(pd.to_datetime(raw_df["Date"]).max().date()) if not raw_df.empty else ""
+            if raw_last and raw_last > pub.get("as_of", ""):
+                (runtime / "market_current.json").unlink(missing_ok=True)
+                data_manager.generate_synthetic_ratios()
+        except Exception:
+            pass
+    spy_df = load_ticker_data("SPY")
+    last_date = str(spy_df["Date"].iloc[-1]).split()[0] if not spy_df.empty and "Date" in spy_df.columns else None
+    try:
+        update_public_snapshot(ROOT / "public")
+    except Exception:
+        pass
+    return {"message": "Saved market data reloaded.", "last_date": last_date}
 
 
 @app.get("/api/cron/market-refresh", include_in_schema=False)
@@ -145,12 +174,16 @@ def sync_yfinance(request: Request):
 
 
 def _run_market_refresh():
-    from update_data import refresh_dashboard
+    from update_data import refresh_dashboard, update_public_snapshot
     try:
         summary = refresh_dashboard()
         legacy._CACHE.clear()
         if summary["updated_count"] == 0:
             return JSONResponse(summary, status_code=503)
+        try:
+            update_public_snapshot(ROOT / "public")
+        except Exception:
+            pass
         return summary
     except RuntimeError as exc:
         return JSONResponse({"message": str(exc)}, status_code=409)
