@@ -495,3 +495,36 @@ class MarketPublicationTests(unittest.TestCase):
             self.assertEqual(updated["prices"]["SPY"][-1][0], "2026-12-04")
             self.assertEqual(updated["overview"]["assets"]["SPY"]["close"], 734.0)
             self.assertEqual(updated["overview"]["assets"]["SPY"]["freshness"]["as_of"], "2026-12-04")
+
+    def test_intraday_bar_syncs_and_overwrites_until_close(self):
+        self.assertEqual(data_manager.latest_available_session(pd.Timestamp("2026-12-16 14:00Z")).date().isoformat(), "2026-12-15")
+        self.assertEqual(data_manager.latest_available_session(pd.Timestamp("2026-12-16 15:00Z")).date().isoformat(), "2026-12-16")
+
+        dates = ["2026-12-14", "2026-12-15", "2026-12-16"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            market_publication, "get_blob_token", return_value=None
+        ):
+            with patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-15")), patch.object(
+                data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-16")
+            ):
+                with patch.object(data_manager.yf, "download", return_value=self.bars(dates, [598.0, 600.0, 601.0])):
+                    res1 = data_manager.sync_tickers_batch(["SPY"])
+                self.assertEqual(res1[0]["last_date"], "2026-12-16")
+                pub1 = market_publication.read_publication(Path(tmp))
+                self.assertTrue(pub1["assets"]["SPY"]["intraday"])
+                self.assertEqual(data_manager.load_ticker_data("SPY")["Close"].iloc[-1], 601.0)
+
+                with patch.object(data_manager.yf, "download", return_value=self.bars(dates[1:], [600.0, 603.5])) as dl:
+                    res2 = data_manager.sync_tickers_batch(["SPY"])
+                self.assertEqual(res2[0]["last_date"], "2026-12-16")
+                self.assertNotIn("period", dl.call_args.kwargs)
+                self.assertEqual(data_manager.load_ticker_data("SPY")["Close"].iloc[-1], 603.5)
+
+            with patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-16")), patch.object(
+                data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-16")
+            ):
+                with patch.object(data_manager.yf, "download", return_value=self.bars(dates[1:], [600.0, 604.0])):
+                    data_manager.sync_tickers_batch(["SPY"])
+                pub3 = market_publication.read_publication(Path(tmp))
+                self.assertFalse(pub3["assets"]["SPY"]["intraday"])
+                self.assertEqual(data_manager.load_ticker_data("SPY")["Close"].iloc[-1], 604.0)

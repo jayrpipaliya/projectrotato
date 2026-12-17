@@ -82,7 +82,7 @@ function overviewSection(title, subtitle, markup, type) {
   return '<section class="overview-section in"><header class="overview-heading"><h2>'+title+'</h2><span>'+subtitle+'</span></header><div class="'+type+'">'+markup+'</div></section>';
 }
 function freshnessLabel(meta, fallbackDate) {
-  const status={current:'Current',saved:'Saved',stale:'Stale',estimated:'Estimate',unavailable:'Unavailable'}[meta?.status]||'Saved';
+  const status={current:'Current',intraday:'Live',saved:'Saved',stale:'Stale',estimated:'Estimate',unavailable:'Unavailable'}[meta?.status]||'Saved';
   const timestamp=meta?.as_of||meta?.fetched_at||fallbackDate;
   return status+(timestamp?' · '+timestamp.slice(0,10):'');
 }
@@ -1523,7 +1523,8 @@ function tickerExplorer(date) {
   const head=hero(symbol+' / '+safe(names[symbol]||'Daily OHLC'),'Single Ticker Explorer','Inspect price trends, drawdown, and historical setup odds.',date,true);
   const options=Object.keys(data.prices).sort().map(t=>'<option value="'+t+'" '+(t===symbol?'selected':'')+'>'+t+'</option>').join('');
   const controls='<div class="vol-toolbar controls"><label>Underlying <select id="explorer-symbol">'+options+'</select></label>'
-    +['Trend','OHLC detail'].map(v=>'<button data-explorer-view="'+v+'" aria-pressed="'+(explorerSelection.view===v)+'">'+v+'</button>').join('')+'</div>';
+    +['Trend','OHLC detail'].map(v=>'<button data-explorer-view="'+v+'" aria-pressed="'+(explorerSelection.view===v)+'">'+v+'</button>').join('')
+    +'<button id="explorer-refresh" type="button">Refresh Ticker</button></div>';
   const day=m?.pct_1d??daily(priceRows()), emaDistance=m?.dist_ema50??(last.close/last.e50-1)*100;
   const spotPrice=m?.close??last?.close;
   const gRec=latest();
@@ -2112,6 +2113,16 @@ function render() {
   if(page==='opportunities') bindOpportunities();
   if(page==='bias') void loadBiasStudy();
   byId('explorer-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('explorer-symbol')?.focus({preventScroll:true});});
+  byId('explorer-refresh')?.addEventListener('click',e=>{
+    const btn=e.currentTarget;
+    btn.disabled=true;
+    btn.textContent='Refreshing…';
+    remoteTicker.delete(state.symbol+'/'+explorerSelection.horizon);
+    explorerStudies.delete(state.symbol);
+    Promise.resolve(loadPageData(true)).finally(()=>{
+      if(btn.isConnected){btn.disabled=false;btn.textContent='Refresh Ticker';}
+    });
+  });
   byId('rotation-pair')?.addEventListener('change',e=>{ratioSelection.pair=e.target.value;render();byId('rotation-pair')?.focus({preventScroll:true});});
   byId('bias-asset')?.addEventListener('change',e=>{biasSelection.ticker=e.target.value;render();byId('bias-asset')?.focus({preventScroll:true});});
   byId('gamma-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('gamma-symbol')?.focus();});
@@ -2350,6 +2361,10 @@ async function syncOnStartup() {
   syncButtons.forEach(button=>button.disabled=false);
   if(results.some(result=>result.ok)){
     backendRequests.clear();
+    remoteTicker.clear();
+    remoteRatios.clear();
+    remoteBias.clear();
+    explorerStudies.clear();
     const key=dataKey();
     const pending=pendingPageLoads.get(key);
     if(pending){

@@ -103,7 +103,7 @@ def _overview_asset_entry(metrics: dict, origin: dict) -> dict | None:
         entry["freshness"] = {
             "source": origin.get("source", "legacy_csv"),
             "as_of": metrics.get("date") or origin.get("as_of"),
-            "status": "current" if origin.get("source") == "yfinance" else "saved",
+            "status": "intraday" if origin.get("intraday") else ("current" if origin.get("source") == "yfinance" else "saved"),
         }
     return entry
 

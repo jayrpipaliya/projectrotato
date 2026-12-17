@@ -149,6 +149,17 @@ def last_completed_session(now=None):
     return session
 
 
+def latest_available_session(now=None):
+    """Return today's NYSE session once the market has opened, else the last completed session."""
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    calendar = equity_calendar()
+    ny_date = now.tz_convert("America/New_York").date()
+    today_session = calendar.date_to_session(ny_date, direction="previous")
+    if today_session.date() == ny_date and now >= calendar.session_open(today_session):
+        return today_session
+    return last_completed_session(now)
+
+
 def extract_yahoo_bars(download, ticker):
     if isinstance(download.columns, pd.MultiIndex):
         level = next((i for i in range(download.columns.nlevels) if ticker in download.columns.get_level_values(i)), None)
@@ -191,12 +202,13 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
         return []
     runtime = Path(PROCESSED_DIR)
     previous = read_publication(runtime)
-    session = last_completed_session()
+    completed_session = last_completed_session()
+    target_session = latest_available_session()
     assets = dict(previous.get("assets", {}))
     histories = {ticker: load_ticker_data(ticker) for ticker in set(tickers) | set(assets)}
     incremental = [t for t in tickers if not histories[t].empty and assets.get(t, {}).get("price_basis") == PRICE_BASIS]
     full = [t for t in tickers if t not in incremental]
-    start = min((histories[t]["Date"].iloc[-1] for t in incremental), default=session) - pd.Timedelta(days=10)
+    start = min((histories[t]["Date"].iloc[-1] for t in incremental), default=completed_session) - pd.Timedelta(days=10)
     settings = {"auto_adjust": True, "progress": False, "timeout": 15}
     recent_download = yf.download(incremental, start=start.date(), **settings) if incremental else pd.DataFrame()
     full_download = yf.download(full, period="max", **settings) if full else pd.DataFrame()
@@ -209,17 +221,30 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
                 old_close = old.set_index("Date")["Close"]
                 new_close = bars.set_index("Date")["Close"]
                 overlap = old_close.index.intersection(new_close.index)
-                if len(overlap) and np.allclose(old_close.loc[overlap], new_close.loc[overlap], rtol=0.000001):
-                    bars = validate_daily_bars(bars, session, old["Date"].iloc[-1])
+                completed_overlap = overlap[overlap <= completed_session]
+                if len(completed_overlap) and np.allclose(old_close.loc[completed_overlap], new_close.loc[completed_overlap], rtol=0.000001):
+                    bar_session = target_session if (target_session > completed_session and (bars["Date"] == target_session).any()) else completed_session
+                    first_session = min(old["Date"].iloc[-1], completed_session)
+                    bars = validate_daily_bars(bars, bar_session, first_session)
                     bars = pd.concat([old.loc[~old["Date"].isin(bars["Date"])], bars], ignore_index=True).sort_values("Date")
                 else:
                     revised = yf.download([ticker], period="max", **settings)
-                    bars = validate_daily_bars(extract_yahoo_bars(revised, ticker), session)
+                    rev_bars = extract_yahoo_bars(revised, ticker)
+                    bar_session = target_session if (target_session > completed_session and (rev_bars["Date"] == target_session).any()) else completed_session
+                    bars = validate_daily_bars(rev_bars, bar_session)
             else:
-                bars = validate_daily_bars(extract_yahoo_bars(full_download, ticker), session)
+                raw_bars = extract_yahoo_bars(full_download, ticker)
+                bar_session = target_session if (target_session > completed_session and (raw_bars["Date"] == target_session).any()) else completed_session
+                bars = validate_daily_bars(raw_bars, bar_session)
             histories[ticker] = bars
-            as_of = bars["Date"].iloc[-1].date().isoformat()
-            assets[ticker] = {"as_of": as_of, "source": "yfinance", "price_basis": PRICE_BASIS}
+            as_of_ts = bars["Date"].iloc[-1]
+            as_of = as_of_ts.date().isoformat()
+            assets[ticker] = {
+                "as_of": as_of,
+                "source": "yfinance",
+                "price_basis": PRICE_BASIS,
+                "intraday": bool(as_of_ts > completed_session),
+            }
             results.append({"ticker": ticker, "status": "updated", "last_date": as_of,
                             "added_rows": len(bars) if old.empty else int((bars["Date"] > old["Date"].iloc[-1]).sum())})
         except (KeyError, ValueError) as exc:
@@ -242,7 +267,11 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
                 saved = load_ticker_data(ratio)
                 if not saved.empty:
                     files[name] = saved.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
-        publish_market(runtime, files, assets, session.date().isoformat(), previous)
+        published_session = max(
+            (pd.Timestamp(a["as_of"]) for a in assets.values() if a.get("as_of")),
+            default=completed_session,
+        ).date().isoformat()
+        publish_market(runtime, files, assets, published_session, previous)
     return results
 
 

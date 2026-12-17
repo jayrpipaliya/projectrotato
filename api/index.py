@@ -120,14 +120,25 @@ def api_market_data():
             as_of = metrics.get("date")
             origin = manifest.get("assets", {}).get(ticker, {})
             source = origin.get("source", "legacy_csv")
-            status = "unavailable" if not as_of else ("stale" if as_of < expected_session else ("current" if source == "yfinance" else "saved"))
+            is_intraday = bool(origin.get("intraday")) and as_of and as_of > expected_session
+            status = (
+                "unavailable" if not as_of
+                else ("intraday" if is_intraday
+                      else ("stale" if as_of < expected_session
+                            else ("current" if source == "yfinance" else "saved")))
+            )
             freshness[ticker] = {**origin, "source": source, "as_of": as_of, "status": status,
                                  "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")}
     for ratio in ("SPY_RSP", "QQQ_RSP", "IWM_QQQ"):
         history = load_ticker_data(ratio)
         as_of = None if history.empty else history["Date"].iloc[-1].date().isoformat()
+        ratio_status = (
+            "unavailable" if not as_of
+            else ("intraday" if as_of > expected_session
+                  else ("stale" if as_of < expected_session else "current"))
+        )
         freshness[ratio] = {"source": "calculated_ratio", "as_of": as_of,
-                            "status": "unavailable" if not as_of else ("stale" if as_of < expected_session else "current"),
+                            "status": ratio_status,
                             "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")}
 
     return clean_json({
