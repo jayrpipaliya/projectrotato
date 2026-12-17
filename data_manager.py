@@ -166,10 +166,39 @@ def extract_yahoo_bars(download, ticker):
         download = download.xs(ticker, axis=1, level=level) if level is not None else pd.DataFrame()
     if download.empty or not set(PRICE_COLUMNS).issubset(download.columns):
         raise ValueError("Provider returned no complete OHLCV columns")
-    bars = download[PRICE_COLUMNS].apply(pd.to_numeric, errors="coerce").dropna(how="all")
+    bars = download[PRICE_COLUMNS].apply(pd.to_numeric, errors="coerce").dropna(subset=["Open", "High", "Low", "Close"])
     bars = bars.rename_axis("Date").reset_index()
     bars["Date"] = pd.to_datetime(bars["Date"]).dt.tz_localize(None).dt.normalize()
     return bars
+
+
+def _extract_intraday_daily_bar(download, ticker, session):
+    """Aggregate intraday bars for `session` into a single daily OHLCV DataFrame row."""
+    if download is None or download.empty:
+        return pd.DataFrame()
+    frame = download
+    if isinstance(frame.columns, pd.MultiIndex):
+        level = next((i for i in range(frame.columns.nlevels) if ticker in frame.columns.get_level_values(i)), None)
+        frame = frame.xs(ticker, axis=1, level=level) if level is not None else pd.DataFrame()
+    if frame.empty or not set(PRICE_COLUMNS).issubset(frame.columns):
+        return pd.DataFrame()
+    idx = pd.to_datetime(frame.index)
+    if idx.tz is None:
+        idx = idx.tz_localize("America/New_York")
+    else:
+        idx = idx.tz_convert("America/New_York")
+    day_rows = frame[PRICE_COLUMNS].apply(pd.to_numeric, errors="coerce")
+    day_rows = day_rows.loc[idx.date == session.date()].dropna(subset=["Open", "High", "Low", "Close"])
+    if day_rows.empty:
+        return pd.DataFrame()
+    return pd.DataFrame([{
+        "Date": pd.Timestamp(session).tz_localize(None).normalize(),
+        "Open": float(day_rows["Open"].iloc[0]),
+        "High": float(day_rows["High"].max()),
+        "Low": float(day_rows["Low"].min()),
+        "Close": float(day_rows["Close"].iloc[-1]),
+        "Volume": float(day_rows["Volume"].fillna(0).sum()),
+    }])
 
 
 def validate_daily_bars(bars, completed_session, first_session=None):
@@ -212,12 +241,35 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
     settings = {"auto_adjust": True, "progress": False, "timeout": 15}
     recent_download = yf.download(incremental, start=start.date(), **settings) if incremental else pd.DataFrame()
     full_download = yf.download(full, period="max", **settings) if full else pd.DataFrame()
+    intraday_download = pd.DataFrame()
+    if 0 <= (target_session - completed_session).days <= 4:
+        missing_today = []
+        for ticker in tickers:
+            dl = recent_download if ticker in incremental else full_download
+            try:
+                extracted = extract_yahoo_bars(dl, ticker)
+                has_target = (extracted["Date"] == target_session).any()
+            except ValueError:
+                has_target = False
+            if not has_target:
+                missing_today.append(ticker)
+        if missing_today:
+            intraday_download = yf.download(missing_today, period="2d", interval="5m", **settings)
+
+    def _merge_intraday_bar(bars, ticker):
+        if intraday_download.empty or (bars["Date"] == target_session).any():
+            return bars
+        intraday_row = _extract_intraday_daily_bar(intraday_download, ticker, target_session)
+        if intraday_row.empty:
+            return bars
+        return pd.concat([bars, intraday_row], ignore_index=True).sort_values("Date").reset_index(drop=True)
+
     results = []
     for ticker in tickers:
         old = histories[ticker]
         try:
             if ticker in incremental:
-                bars = extract_yahoo_bars(recent_download, ticker)
+                bars = _merge_intraday_bar(extract_yahoo_bars(recent_download, ticker), ticker)
                 old_close = old.set_index("Date")["Close"]
                 new_close = bars.set_index("Date")["Close"]
                 overlap = old_close.index.intersection(new_close.index)
@@ -229,11 +281,11 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
                     bars = pd.concat([old.loc[~old["Date"].isin(bars["Date"])], bars], ignore_index=True).sort_values("Date")
                 else:
                     revised = yf.download([ticker], period="max", **settings)
-                    rev_bars = extract_yahoo_bars(revised, ticker)
+                    rev_bars = _merge_intraday_bar(extract_yahoo_bars(revised, ticker), ticker)
                     bar_session = target_session if (target_session > completed_session and (rev_bars["Date"] == target_session).any()) else completed_session
                     bars = validate_daily_bars(rev_bars, bar_session)
             else:
-                raw_bars = extract_yahoo_bars(full_download, ticker)
+                raw_bars = _merge_intraday_bar(extract_yahoo_bars(full_download, ticker), ticker)
                 bar_session = target_session if (target_session > completed_session and (raw_bars["Date"] == target_session).any()) else completed_session
                 bars = validate_daily_bars(raw_bars, bar_session)
             histories[ticker] = bars

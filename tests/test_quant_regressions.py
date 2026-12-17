@@ -528,3 +528,39 @@ class MarketPublicationTests(unittest.TestCase):
                 pub3 = market_publication.read_publication(Path(tmp))
                 self.assertFalse(pub3["assets"]["SPY"]["intraday"])
                 self.assertEqual(data_manager.load_ticker_data("SPY")["Close"].iloc[-1], 604.0)
+
+    def test_nan_daily_bar_falls_back_to_5m_intraday_aggregation(self):
+        dates = ["2026-12-15", "2026-12-16"]
+        daily_with_nan = pd.DataFrame(
+            {
+                ("Open", "SPY"): [600.0, float("nan")],
+                ("High", "SPY"): [602.0, float("nan")],
+                ("Low", "SPY"): [599.0, float("nan")],
+                ("Close", "SPY"): [601.0, float("nan")],
+                ("Volume", "SPY"): [100000.0, 500000.0],
+            },
+            index=pd.to_datetime(dates),
+        )
+        daily_with_nan.columns = pd.MultiIndex.from_tuples(daily_with_nan.columns)
+
+        intraday_5m = pd.DataFrame(
+            {
+                ("Open", "SPY"): [602.0, 603.0],
+                ("High", "SPY"): [604.0, 606.0],
+                ("Low", "SPY"): [601.5, 602.5],
+                ("Close", "SPY"): [603.0, 605.0],
+                ("Volume", "SPY"): [200000.0, 300000.0],
+            },
+            index=pd.to_datetime(["2026-12-16 09:30:00-05:00", "2026-12-16 15:55:00-05:00"]),
+        )
+        intraday_5m.columns = pd.MultiIndex.from_tuples(intraday_5m.columns)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            market_publication, "get_blob_token", return_value=None
+        ), patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-16")), patch.object(
+            data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-16")
+        ), patch.object(data_manager.yf, "download", side_effect=[daily_with_nan, intraday_5m]):
+            res = data_manager.sync_tickers_batch(["SPY"])
+
+        self.assertEqual(res[0]["status"], "updated")
+        self.assertEqual(res[0]["last_date"], "2026-12-16")
