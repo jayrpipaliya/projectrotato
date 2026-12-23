@@ -132,6 +132,30 @@ class ForwardVolatilityTests(unittest.TestCase):
         self.assertIsNone(response["term_chains"][0]["Put_Ask"])
         json.dumps(response, allow_nan=False)
 
+    def test_options_refresh_uses_real_chain_timestamp_and_separate_price_history(self):
+        expiry = "2027-01-08"
+        fetched_at = "2026-12-23T01:02:03+00:00"
+        term = pd.DataFrame([{"Expiration": expiry, "DTE": 16, "ATM_IV": 24.0,
+                              "ATM_Strike": 100, "Call_Bid": 2.0, "Call_Ask": 2.2}])
+        term.attrs["fetched_at"] = fetched_at
+        history = pd.DataFrame({"Date": pd.to_datetime(["2026-12-21", "2026-12-22"]),
+                                "Open": [100.0, 101.0], "High": [101.0, 102.0], "Low": [99.0, 100.0],
+                                "Close": [100.0, 101.0], "Volume": [1000.0, 1100.0]})
+        with (
+            patch.object(self.api, "load_ticker_data", return_value=history),
+            patch.object(options_engine, "fetch_term_structure", return_value=(term, 101, None)) as fetch,
+            patch.object(options_engine, "analyze_smile_and_skew", return_value={"dte": 16, "exp_move": 5, "fetched_at": fetched_at}) as smile,
+            patch.object(options_engine, "compute_realized_volatilities", return_value={"HV_30_clean": 20, "HV_252": 21}),
+            patch.object(options_engine, "compare_iv_to_realized_volatility", return_value={}),
+        ):
+            response = self.api.api_options("SPY", None, None, expiry, refresh=True)
+        self.assertTrue(fetch.call_args.kwargs["force_refresh"])
+        self.assertTrue(smile.call_args.kwargs["force_refresh"])
+        self.assertEqual(response["freshness"]["fetched_at"], fetched_at)
+        self.assertEqual(response["smile"]["fetched_at"], fetched_at)
+        self.assertEqual(response["price_history_as_of"], "2026-12-22")
+        self.assertEqual([row[0] for row in response["price_history"]], ["2026-12-21", "2026-12-22"])
+
     def test_strict_quote_inversion_rejects_out_of_range_prices(self):
         price = options_engine.black_scholes_price(100, 100, 0.1, 0.25)
         self.assertAlmostEqual(options_engine.implied_vol_solver(price, 100, 100, 0.1, strict=True), 0.25)
@@ -139,6 +163,27 @@ class ForwardVolatilityTests(unittest.TestCase):
 
 
 class VolatilityComparisonTests(unittest.TestCase):
+    def test_manual_options_refresh_bypasses_cache_and_keeps_retrieval_timestamp(self):
+        expiry = (pd.Timestamp.now(tz="America/New_York").normalize() + pd.Timedelta(days=21)).date().isoformat()
+        quote = {"strike": 100.0, "bid": 2.0, "ask": 2.5, "volume": 10, "openInterest": 500,
+                 "impliedVolatility": 0.31, "lastPrice": 2.25}
+        first = pd.DataFrame([quote])
+        second = pd.DataFrame([{**quote, "bid": 3.0, "ask": 3.5, "impliedVolatility": 0.42}])
+        ticker = SimpleNamespace(options=[expiry], fast_info=SimpleNamespace(last_price=100, previous_close=99))
+        options_engine.fetch_term_structure.clear()
+        self.addCleanup(options_engine.fetch_term_structure.clear)
+        with patch.object(options_engine.yf, "Ticker", return_value=ticker), patch.object(
+            ticker, "option_chain", side_effect=[SimpleNamespace(calls=first, puts=first), SimpleNamespace(calls=second, puts=second)], create=True
+        ) as provider:
+            original = options_engine.fetch_term_structure("SPY")[0]
+            cached = options_engine.fetch_term_structure("SPY")[0]
+            refreshed = options_engine.fetch_term_structure("SPY", force_refresh=True)[0]
+            self.assertEqual(provider.call_count, 2)
+        self.assertEqual(original.attrs["fetched_at"], cached.attrs["fetched_at"])
+        self.assertNotEqual(original.attrs["fetched_at"], refreshed.attrs["fetched_at"])
+        self.assertEqual(refreshed.iloc[0]["Call_Bid"], 3.0)
+        self.assertEqual(refreshed.iloc[0]["ATM_IV"], 42.0)
+
     def test_constant_maturity_interpolates_total_variance_without_extrapolating(self):
         marks = options_engine.constant_maturity_iv([
             {"Expiration": "2027-01-20", "DTE": 20, "ATM_IV": 20},
@@ -150,14 +195,16 @@ class VolatilityComparisonTests(unittest.TestCase):
         self.assertNotIn("90", marks)
 
     def test_scheduled_scan_records_session_iv_marks(self):
-        def scan(*, save, iv_marks):
+        def scan(*, save, iv_marks, force_refresh, allow_cached_fallback):
             self.assertFalse(save)
+            self.assertTrue(force_refresh)
+            self.assertFalse(allow_cached_fallback)
             iv_marks["SPY"] = {"30": {"iv": 23.5}}
-            return {"scan_timestamp": 100, "scan_date": "2026-11-27"}
+            return {"scan_timestamp": 100, "scan_date": "2026-11-27", "opportunities": [{"ticker": "SPY"}]}
 
         with tempfile.TemporaryDirectory() as tmp, (
             patch.object(data_manager, "PROCESSED_DIR", tmp)
-        ), patch.object(opportunities_engine, "OPPORTUNITIES_FILE", Path(tmp) / "opportunities.json"), patch.object(
+        ), patch.object(update_data, "restore_market"), patch.object(
             opportunities_engine, "scan_volatility_opportunities", side_effect=scan
         ), patch.object(update_data.time, "time", return_value=100), patch.object(
             gamma_tracker, "get_market_session_date", return_value="2026-11-27"
@@ -331,6 +378,147 @@ class GammaProvenanceTests(unittest.TestCase):
 
 
 class MarketPublicationTests(unittest.TestCase):
+    def test_ratio_rotations_use_matched_leg_sessions_for_every_panel(self):
+        api = importlib.import_module("api.index")
+        dates = data_manager.equity_calendar().sessions_in_range(pd.Timestamp("2026-09-01"), pd.Timestamp("2026-12-22"))
+        histories = {ticker: self.bars(dates, [base + i * step for i in range(len(dates))]).rename_axis("Date").reset_index()
+                     for ticker, base, step in [("SPY", 600, 2), ("RSP", 180, .4), ("QQQ", 500, 1.6), ("IWM", 210, .3)]}
+        histories["RSP"] = histories["RSP"].iloc[:-1]
+        assets = {ticker: {"source": "yfinance"} for ticker in histories}
+        with patch.object(api, "load_ticker_data", side_effect=histories.__getitem__) as load, patch.object(
+            data_manager, "current_publication", return_value={"snapshot_id": "test", "assets": assets}
+        ), patch.object(data_manager, "last_completed_session", return_value=dates[-1]), patch.object(
+            data_manager, "latest_available_session", return_value=dates[-1]
+        ):
+            response = api.api_ratio_rotations()["ratios"]
+        self.assertEqual(load.call_count, 4)
+        self.assertEqual(set(response), {"SPY/RSP", "QQQ/RSP", "IWM/QQQ"})
+        self.assertEqual(response["SPY/RSP"]["freshness"]["as_of"], dates[-2].date().isoformat())
+        self.assertEqual(response["QQQ/RSP"]["freshness"]["lagging_tickers"], ["RSP"])
+        self.assertEqual(response["IWM/QQQ"]["freshness"]["status"], "current")
+        for pair, item in response.items():
+            self.assertEqual(item["dates"][-1], item["freshness"]["as_of"])
+            self.assertEqual(item["close"][-1], item["summary"]["current"])
+            self.assertEqual(item["freshness"]["snapshot_id"], "test")
+            self.assertEqual([leg["ticker"] for leg in item["study"]["legs"]], pair.split("/"))
+
+    def test_ratio_refresh_updates_all_four_underlying_benchmarks(self):
+        tickers = ["SPY", "RSP", "QQQ", "IWM"]
+        rows = [{"ticker": ticker, "status": "updated", "last_date": "2026-12-22"} for ticker in tickers]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            update_data, "restore_market"
+        ), patch.object(data_manager, "current_publication", return_value={}), patch.object(
+            data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-22")
+        ), patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-22")), patch.object(
+            data_manager, "sync_tickers_batch", return_value=rows
+        ) as sync:
+            response = update_data.refresh_ratios()
+        sync.assert_called_once_with(tickers)
+        self.assertEqual(response["updated_count"], 4)
+        self.assertEqual(response["last_date"], "2026-12-22")
+
+    def test_mag7_flow_aligns_diagnostics_and_benchmark_to_latest_shared_session(self):
+        api = importlib.import_module("api.index")
+        dates = ["2026-12-18", "2026-12-21", "2026-12-22"]
+        history = self.bars(dates, [100.0, 101.0, 102.0]).rename_axis("Date").reset_index()
+        assets = {ticker: {"source": "yfinance", "as_of": dates[-1]} for ticker in data_manager.MAG_7 + ["QQQ"]}
+        assets["QQQ"]["as_of"] = dates[-2]
+
+        def load(ticker):
+            return history.iloc[:-1] if ticker == "QQQ" else history
+
+        def metrics(frame):
+            return {"date": frame["Date"].iloc[-1].date().isoformat(), "close": frame["Close"].iloc[-1]}
+
+        with patch.object(api, "load_ticker_data", side_effect=load), patch.object(api, "compute_all_metrics", side_effect=metrics), patch.object(
+            data_manager, "current_publication", return_value={"snapshot_id": "test", "assets": assets}
+        ), patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp(dates[-1])), patch.object(
+            data_manager, "latest_available_session", return_value=pd.Timestamp(dates[-1])
+        ):
+            response = api.api_mag7_flow()
+        self.assertEqual(response["freshness"]["as_of"], dates[-2])
+        self.assertEqual(response["freshness"]["status"], "stale")
+        self.assertEqual(response["freshness"]["lagging_tickers"], ["QQQ"])
+        self.assertEqual(response["freshness"]["snapshot_id"], "test")
+        self.assertEqual({m["date"] for m in response["metrics"].values()}, {dates[-2]})
+        self.assertEqual({rows[-1]["date"] for rows in response["history"].values()}, {dates[-2]})
+        self.assertTrue(all(len(rows) == 2 for rows in response["history"].values()))
+
+    def test_mag7_refresh_publishes_seven_stocks_and_qqq_together(self):
+        tickers = data_manager.MAG_7 + ["QQQ"]
+        rows = [{"ticker": ticker, "status": "updated", "last_date": "2026-12-22"} for ticker in tickers]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            update_data, "restore_market"
+        ), patch.object(data_manager, "current_publication", return_value={}), patch.object(
+            data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-22")
+        ), patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-22")), patch.object(
+            data_manager, "sync_tickers_batch", return_value=rows
+        ) as sync:
+            response = update_data.refresh_mag7()
+        sync.assert_called_once_with(tickers)
+        self.assertEqual(response["updated_count"], 8)
+        self.assertEqual(response["last_date"], "2026-12-22")
+
+    def test_hosted_market_refresh_cannot_report_local_only_publication(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"VERCEL": "1"}), patch.object(
+            market_publication, "get_blob_token", return_value=None
+        ):
+            with self.assertRaisesRegex(OSError, "Durable market storage"):
+                market_publication.publish_market(Path(tmp), {"spy_us_d.csv": b"data"}, {}, "2026-12-22", {})
+            self.assertFalse(market_publication.read_publication(Path(tmp)))
+
+    def test_default_market_refresh_includes_all_supported_tickers(self):
+        dates = ["2026-12-21", "2026-12-22"]
+        download = pd.concat({
+            "SPY": self.bars(dates, [700, 705]),
+            "MU": self.bars(dates, [770, 780]),
+        }, axis=1)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            data_manager, "RAW_CSV_DIR", tmp
+        ), patch.object(market_publication, "get_blob_token", return_value=None), patch.object(
+            data_manager, "MAG_7", []
+        ), patch.object(data_manager, "INDEXES", ["SPY"]), patch.object(data_manager, "SECTORS", []), patch.object(
+            data_manager, "MACRO_ASSETS", []
+        ), patch.object(data_manager, "get_available_tickers", return_value=["SPY", "MU", "SPY_RSP"]), patch.object(
+            data_manager, "last_completed_session", return_value=pd.Timestamp(dates[-1])
+        ), patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp(dates[-1])), patch.object(
+            data_manager.yf, "download", return_value=download
+        ):
+            result = data_manager.sync_tickers_batch()
+            self.assertEqual({row["ticker"] for row in result if row["status"] == "updated"}, {"SPY", "MU"})
+            self.assertEqual(data_manager.load_ticker_data("MU")["Close"].iloc[-1], 780)
+
+    def test_ticker_payload_reports_its_own_freshness_and_aligned_ohlc(self):
+        api = importlib.import_module("api.index")
+        frame = self.bars(["2026-12-10", "2026-12-11"], [700, 705]).rename_axis("Date").reset_index()
+        with patch.object(api, "load_ticker_data", return_value=frame), patch.object(
+            api, "compute_all_metrics", return_value={"date": "2026-12-11", "close": 705}
+        ), patch.object(gamma_tracker, "load_gamma_history", return_value=[]), patch.object(
+            options_engine, "get_straddle_expected_moves", return_value=None
+        ), patch.object(data_manager, "current_publication", return_value={"assets": {"SPY": {"source": "yfinance"}}, "snapshot_id": "test"}), patch.object(
+            data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-22")
+        ), patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-22")):
+            payload = api.api_ticker("SPY", horizon="1 Year", include_ohlc=True)
+        self.assertEqual(payload["freshness"]["status"], "stale")
+        self.assertTrue(payload["freshness"]["refresh_needed"])
+        self.assertEqual(payload["freshness"]["as_of"], payload["dates"][-1])
+        self.assertEqual(payload["ohlc_rows"][-1][0], payload["metrics"]["date"])
+        self.assertEqual(payload["ohlc_rows"][-1][4], payload["close"][-1])
+
+    def test_single_ticker_refresh_fetches_only_requested_symbol(self):
+        frame = self.bars(["2026-12-22"], [780]).rename_axis("Date").reset_index()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            update_data, "restore_market"
+        ), patch.object(data_manager, "load_ticker_data", return_value=frame), patch.object(
+            data_manager, "current_publication", return_value={}
+        ), patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp("2026-12-22")), patch.object(
+            data_manager, "latest_available_session", return_value=pd.Timestamp("2026-12-22")
+        ), patch.object(data_manager, "sync_tickers_batch", return_value=[{"ticker": "MU", "status": "updated", "last_date": "2026-12-22"}]) as sync:
+            self.assertEqual(update_data.refresh_ticker("MU", force=False)["last_date"], "2026-12-22")
+            sync.assert_not_called()
+            self.assertEqual(update_data.refresh_ticker("MU")["last_date"], "2026-12-22")
+            sync.assert_called_once_with(["MU"])
+
     def test_atomic_write_retries_windows_file_sharing_denials(self):
         denied = PermissionError("Open reader")
         denied.winerror = 32
@@ -380,6 +568,14 @@ class MarketPublicationTests(unittest.TestCase):
         week = self.bars(["2026-11-25", "2026-11-30"], [100, 101])
         with self.assertRaisesRegex(ValueError, "missing"):
             data_manager.validate_daily_bars(data_manager.extract_yahoo_bars(week, "SPY"), pd.Timestamp("2026-11-30"))
+
+    def test_legacy_holidays_do_not_reject_a_current_complete_history(self):
+        dates = ["1969-12-24", "1969-12-26", "1970-01-02", "1970-01-05", "1970-01-06"]
+        bars = data_manager.extract_yahoo_bars(self.bars(dates, [100, 101, 102, 103, 104]), "BA")
+        validated = data_manager.validate_daily_bars(bars, pd.Timestamp("1970-01-06"))
+        self.assertEqual(validated["Date"].tolist(), list(pd.to_datetime(dates)))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            data_manager.validate_daily_bars(bars[bars.Date != pd.Timestamp("1970-01-05")], pd.Timestamp("1970-01-06"))
 
     def test_validate_daily_bars_clamps_ulp_rounding_and_rejects_invalid_ohlcv(self):
         rounded = pd.DataFrame({
@@ -451,12 +647,51 @@ class MarketPublicationTests(unittest.TestCase):
         self.assertEqual(res_cached["freshness"]["status"], "stale")
         self.assertEqual(res_cached["freshness"]["source"], "saved_scan")
 
-        with patch.object(opportunities_engine, "scan_volatility_opportunities", return_value=live_payload) as scan_live:
+        with patch.object(update_data, "refresh_opportunities", return_value={"payload": live_payload}) as scan_live:
             res_live = api.api_opportunities(refresh=True)
-        scan_live.assert_called_once_with()
+        scan_live.assert_called_once_with(include_payload=True)
         self.assertEqual(res_live["freshness"]["status"], "current")
         self.assertEqual(res_live["freshness"]["source"], "live_scan")
         self.assertEqual(res_live["opportunities"], [{"ticker": "QQQ"}])
+
+    def test_opportunities_scan_persists_to_shared_storage_and_is_restored_by_a_new_worker(self):
+        old = {"scan_timestamp": 50, "opportunities": [{"ticker": "SPY"}]}
+        current = {"scan_timestamp": 100, "completed_timestamp": 105, "scan_date": "2026-12-22", "opportunities": [{"ticker": "QQQ"}]}
+        blob = {"pathname": "opportunities.json", "url": "https://blob.test/opportunities.json"}
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other, patch.object(
+            data_manager, "PROCESSED_DIR", tmp
+        ), patch.object(update_data, "restore_market"), patch.object(update_data.time, "time", return_value=100), patch.object(
+            opportunities_engine, "scan_volatility_opportunities", return_value=current
+        ) as scan, patch.object(durable_storage, "get_blob_token", return_value="configured"), patch.object(
+            durable_storage, "blob_list", return_value=[blob]
+        ), patch.object(durable_storage, "blob_get", return_value=(json.dumps(old).encode(), '"previous"')) as download, patch.object(
+            durable_storage, "blob_put", return_value={"url": blob["url"]}
+        ) as upload:
+            result = update_data.refresh_opportunities(include_payload=True)
+            scan.assert_called_once_with(save=False, iv_marks={}, force_refresh=True, allow_cached_fallback=False)
+            self.assertEqual(upload.call_args.args[0], "opportunities.json")
+            self.assertEqual(upload.call_args.kwargs, {"overwrite": True, "if_match": '"previous"'})
+            persisted = upload.call_args.args[1]
+            self.assertEqual(result["payload"]["publication"]["storage"], "vercel_blob")
+            self.assertEqual(json.loads((Path(tmp) / "opportunities.json").read_bytes()), json.loads(persisted))
+            (Path(other) / "opportunities.json").write_text(json.dumps(old), encoding="utf-8")
+            download.return_value = persisted
+            with patch.dict(durable_storage._restore_checks, {"opportunities.json": float("inf")}):
+                durable_storage.restore_auxiliary(Path(other), "opportunities.json", force=True)
+            self.assertEqual(json.loads((Path(other) / "opportunities.json").read_bytes()), json.loads(persisted))
+
+    def test_failed_opportunities_scan_keeps_published_scan(self):
+        old = {"scan_timestamp": 10, "opportunities": [{"ticker": "SPY"}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            update_data, "restore_market"
+        ), patch.object(update_data.time, "time", return_value=100), patch.object(durable_storage, "get_blob_token", return_value=None), patch.object(
+            opportunities_engine, "scan_volatility_opportunities", return_value={"scan_timestamp": 100, "opportunities": []}
+        ):
+            target = Path(tmp) / "opportunities.json"
+            target.write_text(json.dumps(old), encoding="utf-8")
+            with self.assertRaisesRegex(OSError, "No new opportunities scan"):
+                update_data.refresh_opportunities()
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), old)
 
     def test_update_public_snapshot_replaces_stale_prices_and_overview(self):
         import update_data

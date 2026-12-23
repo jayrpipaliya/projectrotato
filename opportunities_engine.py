@@ -38,7 +38,7 @@ def _below_rv_median(*percentiles):
     return any(value is not None and value <= 50 for value in percentiles)
 
 
-def _scan_single_ticker(ticker, *, marks=None):
+def _scan_single_ticker(ticker, *, marks=None, coverage=None, force_refresh=False):
     """Scans a single ticker across expirations for volatility discounts and mispricings."""
     try:
         df_hist = load_ticker_data(ticker)
@@ -49,16 +49,18 @@ def _scan_single_ticker(ticker, *, marks=None):
         clean_hv = float(hvs.get('HV_30_clean', hvs.get('HV_30', 20.0)))
         hv_1y = float(hvs.get('HV_252', hvs.get('HV_1Y', 20.0)))
         
-        term_df, spot_price, next_earnings = fetch_term_structure(ticker, hvs_dict=hvs, hv_benchmark=clean_hv)
+        term_df, spot_price, next_earnings = fetch_term_structure(ticker, hvs_dict=hvs, hv_benchmark=clean_hv, force_refresh=force_refresh)
         if term_df is None or term_df.empty or spot_price is None:
             return ticker, []
 
         if marks is not None:
             marks.update(constant_maturity_iv(term_df.to_dict("records")))
+        price_history_as_of = pd.Timestamp(df_hist["Date"].iloc[-1]).date().isoformat() if "Date" in df_hist else None
+        options_fetched_at = term_df.attrs.get("fetched_at")
 
         front_iv = float(term_df['ATM_IV'].iloc[0])
         front_dte = int(term_df['DTE'].iloc[0])
-        iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=front_iv)
+        iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=front_iv, df_history=df_hist)
         front_iv_pct = iv_stats['iv_vs_rv_percentile']
         front_iv_rank = iv_stats['iv_vs_rv_range_position']
         vol_regime = iv_stats.get('vol_regime', 'Neutral Volatility')
@@ -97,7 +99,7 @@ def _scan_single_ticker(ticker, *, marks=None):
             ratio_1y = round(atm_iv / max(hv_1y, 0.1), 2)
             term_spread = round(atm_iv - front_iv, 1)
 
-            contract_iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=atm_iv)
+            contract_iv_stats = compare_iv_to_realized_volatility(ticker, current_iv_pct=atm_iv, df_history=df_hist)
             contract_iv_pct = contract_iv_stats['iv_vs_rv_percentile']
             contract_iv_rank = contract_iv_stats['iv_vs_rv_range_position']
 
@@ -157,6 +159,8 @@ def _scan_single_ticker(ticker, *, marks=None):
 
             ticker_opps.append({
                 "ticker": ticker,
+                "price_history_as_of": price_history_as_of,
+                "options_fetched_at": options_fetched_at,
                 "spot_price": round(spot_price, 2),
                 "horizon": tenor,
                 "horizon_code": horizon_code,
@@ -194,12 +198,14 @@ def _scan_single_ticker(ticker, *, marks=None):
                 "type_badge": type_badge,
                 "recommended_strategy": strategy
             })
+        if coverage is not None:
+            coverage.update({"options_fetched_at": options_fetched_at, "price_history_as_of": price_history_as_of})
         return ticker, ticker_opps
     except Exception as e:
         print(f"[Opportunities Engine] Error scanning {ticker}: {e}")
         return ticker, []
 
-def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
+def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None, force_refresh=False, allow_cached_fallback=True):
     """
     Scans the options universe across 3-Month (~90D), 6-Month (~180D), and LEAP (1Y+) horizons.
     Identifies contracts where Implied Volatility is cheap relative to:
@@ -210,13 +216,21 @@ def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
     tickers = universe or DEFAULT_UNIVERSE
     opportunities = []
     scan_timestamp = int(time.time())
-    scan_date_str = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    publication = data_manager.current_publication()
+    coverage = {ticker: {} for ticker in tickers}
+
+    def run_pinned(fn, *args, **kwargs):
+        context = data_manager.market_read_version.set(publication)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            data_manager.market_read_version.reset(context)
 
     # Scan tickers concurrently with ThreadPoolExecutor
     max_workers = min(6, len(tickers))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         ticker_marks = {ticker: {} for ticker in tickers} if iv_marks is not None else {}
-        futures = {executor.submit(_scan_single_ticker, t, marks=ticker_marks.get(t)): t for t in tickers}
+        futures = {executor.submit(run_pinned, _scan_single_ticker, t, marks=ticker_marks.get(t), coverage=coverage[t], force_refresh=force_refresh): t for t in tickers}
         for future in as_completed(futures):
             try:
                 _, ticker_opps = future.result()
@@ -230,7 +244,7 @@ def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
         iv_marks.update({ticker: marks for ticker, marks in ticker_marks.items() if marks})
 
     # Safety Guardrail: If live scan yielded 0 opportunities (network/rate limit), fallback to existing cache
-    if not opportunities:
+    if not opportunities and allow_cached_fallback:
         print("[Opportunities Engine] Scan yielded 0 opportunities; falling back to existing cache if available.")
         cached = _read_cached_opportunities()
         if cached and cached.get('opportunities'):
@@ -275,7 +289,7 @@ def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
         unique_opp_tickers = list({o['ticker'] for o in opportunities})
         if unique_opp_tickers:
             with ThreadPoolExecutor(max_workers=min(6, len(unique_opp_tickers))) as conf_exec:
-                conf_futures = {conf_exec.submit(compute_confluence_score, t): t for t in unique_opp_tickers}
+                conf_futures = {conf_exec.submit(run_pinned, compute_confluence_score, t): t for t in unique_opp_tickers}
                 for cf in as_completed(conf_futures):
                     t = conf_futures[cf]
                     try:
@@ -374,10 +388,15 @@ def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
         "peak_iv_crush": peak_crush
     }
 
+    completed_timestamp = int(time.time())
     payload = {
         "scan_timestamp": scan_timestamp,
-        "scan_date": scan_date_str,
+        "completed_timestamp": completed_timestamp,
+        "scan_date": pd.Timestamp(completed_timestamp, unit="s", tz="UTC").tz_convert("America/New_York").strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "market_snapshot_id": publication.get("snapshot_id"),
         "universe_count": len(tickers),
+        "scanned_count": sum(bool(item) for item in coverage.values()),
+        "missing_tickers": [ticker for ticker, item in coverage.items() if not item],
         "total_opportunities": len(opportunities),
         "relative_discount_count": relative_discount_count,
         "inverted_count": inverted_count,

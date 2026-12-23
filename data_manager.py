@@ -38,6 +38,7 @@ MAG_7 = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA"]
 INDEXES = ["SPY", "QQQ", "DIA", "IWM", "RSP"]
 SECTORS = ["XLK", "XLF", "XLV", "XLE", "XLI", "XLY", "XLP", "XLU", "XLB", "XLC", "XBI", "SMH"]
 MACRO_ASSETS = ["GLD", "USO", "TLT", "IBIT"]
+SYNTHETIC_RATIO_PAIRS = {"SPY_RSP": ("SPY", "RSP"), "QQQ_RSP": ("QQQ", "RSP"), "IWM_QQQ": ("IWM", "QQQ")}
 
 # Fast in-memory cache for serverless environments (e.g. Vercel read-only containers)
 _IN_MEMORY_TICKER_DATA: dict[str, pd.DataFrame] = {}
@@ -207,8 +208,12 @@ def validate_daily_bars(bars, completed_session, first_session=None):
         raise ValueError("No completed daily bars or duplicate sessions")
     calendar = equity_calendar()
     actual = pd.DatetimeIndex(bars["Date"])
-    expected = calendar.sessions_in_range(first_session if first_session is not None else actual[0], completed_session)
-    if len(expected.difference(actual)) or len(actual.difference(calendar.sessions_in_range(actual[0], completed_session))):
+    # The calendar includes some historical exchange holidays before 1970 as sessions.
+    # Preserve valid older provider bars, but require uninterrupted coverage from 1970 onward.
+    continuity_start = max(first_session if first_session is not None else actual[0], pd.Timestamp("1970-01-01"))
+    missing = (calendar.sessions_in_range(continuity_start, completed_session).difference(actual)
+               if continuity_start <= completed_session else pd.DatetimeIndex([]))
+    if actual[-1] != completed_session or len(missing) or len(actual.difference(calendar.sessions_in_range(actual[0], completed_session))):
         raise ValueError("Provider history has missing or unexpected market sessions")
     values = bars[PRICE_COLUMNS]
     bar_max = values[["Open", "Low", "Close"]].max(axis=1)
@@ -226,7 +231,11 @@ def validate_daily_bars(bars, completed_session, first_session=None):
 
 def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[dict]:
     """Validate adjusted series and publish one complete, versioned market dataset."""
-    tickers = list(dict.fromkeys(tickers if tickers is not None else MAG_7 + INDEXES + SECTORS + MACRO_ASSETS))
+    if tickers is None:
+        tickers = MAG_7 + INDEXES + SECTORS + MACRO_ASSETS + [
+            ticker for ticker in get_available_tickers() if re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", ticker)
+        ]
+    tickers = list(dict.fromkeys(tickers))
     if not tickers:
         return []
     runtime = Path(PROCESSED_DIR)
@@ -412,44 +421,34 @@ def update_all_tickers(tickers: list[str] = None, progress_callback=None, force:
     generate_synthetic_ratios()
     return results
 
+def synthetic_ratio_frame(df_num, df_den):
+    """Calculate a price ratio from matching sessions in two price histories."""
+    if df_num.empty or df_den.empty:
+        return pd.DataFrame()
+    numerator = df_num[["Date", "Close", "Volume"]].rename(columns={"Close": "Num_Close", "Volume": "Num_Volume"}).copy()
+    denominator = df_den[["Date", "Close", "Volume"]].rename(columns={"Close": "Den_Close", "Volume": "Den_Volume"}).copy()
+    numerator["Date"] = pd.to_datetime(numerator["Date"])
+    denominator["Date"] = pd.to_datetime(denominator["Date"])
+    merged = numerator.merge(denominator, on="Date", how="inner").sort_values("Date")
+    merged = merged.loc[np.isfinite(merged["Num_Close"]) & np.isfinite(merged["Den_Close"]) &
+                        (merged["Num_Close"] > 0) & (merged["Den_Close"] > 0)]
+    if merged.empty:
+        return pd.DataFrame()
+    ratio = merged["Num_Close"] / merged["Den_Close"]
+    return pd.DataFrame({"Date": merged["Date"], "Open": ratio, "High": ratio, "Low": ratio,
+                         "Close": ratio, "Volume": (merged["Num_Volume"] + merged["Den_Volume"]) / 2}).reset_index(drop=True)
+
+
 def generate_synthetic_ratios(histories=None):
     """Generates synthetic ratio series: SPY/RSP, QQQ/RSP, IWM/QQQ."""
-    pairs = [
-        ("SPY", "RSP", "SPY_RSP"),
-        ("QQQ", "RSP", "QQQ_RSP"),
-        ("IWM", "QQQ", "IWM_QQQ")
-    ]
     files = {}
-    for num, den, ratio_name in pairs:
+    for ratio_name, (num, den) in SYNTHETIC_RATIO_PAIRS.items():
         try:
             df_num = load_ticker_data(num) if histories is None else histories.get(num, pd.DataFrame())
             df_den = load_ticker_data(den) if histories is None else histories.get(den, pd.DataFrame())
-            if df_num.empty or df_den.empty:
+            ratio_df = synthetic_ratio_frame(df_num, df_den)
+            if ratio_df.empty:
                 continue
-
-            df_num = df_num.copy()
-            df_den = df_den.copy()
-            df_num["Date"] = pd.to_datetime(df_num["Date"])
-            df_den["Date"] = pd.to_datetime(df_den["Date"])
-
-            merged = pd.merge(
-                df_num[["Date", "Close", "Volume"]].rename(columns={"Close": f"Close_{num}", "Volume": f"Volume_{num}"}),
-                df_den[["Date", "Close", "Volume"]].rename(columns={"Close": f"Close_{den}", "Volume": f"Volume_{den}"}),
-                on="Date",
-                how="inner"
-            ).sort_values("Date")
-
-            if merged.empty:
-                continue
-
-            merged["Close"] = merged[f"Close_{num}"] / merged[f"Close_{den}"]
-            merged["Open"] = merged["Close"]
-            merged["High"] = merged["Close"]
-            merged["Low"] = merged["Close"]
-            merged["Volume"] = (merged[f"Volume_{num}"] + merged[f"Volume_{den}"]) / 2
-
-            ratio_df = merged[["Date", "Open", "High", "Low", "Close", "Volume"]].copy()
-            ratio_df["Date"] = pd.to_datetime(ratio_df["Date"])
             if histories is not None:
                 files[f"{ratio_name.lower()}.csv"] = ratio_df.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
                 continue

@@ -12,7 +12,7 @@ Institutional Options Volatility Desk & Strike Selection Engine
 
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -34,11 +34,11 @@ def st_cache(func=None, ttl=600, *, should_cache=None):
         lock = Lock()
 
         @wraps(f)
-        def wrapped(*args, **kw):
+        def wrapped(*args, force_refresh=False, **kw):
             key = (_cache_key(args), _cache_key(tuple(sorted(kw.items()))))
             with lock:
                 cached = cache.get(key)
-                if cached and time.monotonic() < cached[1]:
+                if not force_refresh and cached and time.monotonic() < cached[1]:
                     return cached[0]
                 future = in_flight.get(key)
                 starts_work = future is None
@@ -260,15 +260,16 @@ def constant_maturity_iv(chains):
     return marks
 
 
-def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None):
+def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None, *, df_history=None):
     """Compare current IV with up to 252 observations of annualized 21-session realized volatility."""
     t_up = str(ticker_symbol).upper().strip()
-    df = None
-    try:
-        from data_manager import load_ticker_data
-        df = load_ticker_data(t_up)
-    except Exception:
-        pass
+    df = df_history
+    if df is None:
+        try:
+            from data_manager import load_ticker_data
+            df = load_ticker_data(t_up)
+        except Exception:
+            pass
 
     if df is None or len(df) < 41:
         try:
@@ -909,7 +910,7 @@ def get_next_earnings_date(ticker_symbol):
     return None
 
 # ----------------- TERM STRUCTURE SCANNER (WITH EVENT PARTITIONING) -----------------
-@st_cache(should_cache=lambda result: not result[0].empty)
+@st_cache(ttl=120, should_cache=lambda result: not result[0].empty)
 def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
     """
     Multithreaded fetch of active expiration chains.
@@ -936,7 +937,7 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
         spot_price = _positive_finite(fast_info.last_price) or _positive_finite(fast_info.previous_close)
         if spot_price is None:
             return pd.DataFrame(), None, next_earnings
-        today = pd.Timestamp.now().normalize()
+        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
         
         target_exps = [e for e in expirations if 1 <= (pd.Timestamp(e) - today).days <= 730]
         
@@ -1102,12 +1103,13 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
             
         rows = [r for r in results if r is not None]
         df_res = pd.DataFrame(rows).sort_values('DTE').reset_index(drop=True)
+        df_res.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
         return df_res, spot_price, next_earnings
     except Exception:
         return pd.DataFrame(), None, None
 
 # ----------------- ASYMMETRIC LOG-MONEYNESS SKEW & GREEKS MODELER -----------------
-@st_cache(should_cache=lambda result: result is not None)
+@st_cache(ttl=120, should_cache=lambda result: result is not None)
 def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bullish", side="Buy"):
     """
     Fetches option chain, cleans data, fits an Asymmetric Cubic Skew over Log-Moneyness ln(K/S),
@@ -1117,13 +1119,14 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
     try:
         t = yf.Ticker(ticker_symbol)
         chain = t.option_chain(expiration)
+        fetched_at = datetime.now(timezone.utc).isoformat()
         calls = chain.calls.copy()
         puts = chain.puts.copy()
         
         min_strike = spot_price * 0.82
         max_strike = spot_price * 1.18
         
-        today = pd.Timestamp.now().normalize()
+        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
         dte = max((pd.Timestamp(expiration) - today).days, 1)
         t_years = dte / 365.25
         r = 0.045  # ~4.5% risk-free rate proxy
@@ -1457,6 +1460,7 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
             'spot_price': spot_price,
             'dte': dte,
             'expiration': expiration,
+            'fetched_at': fetched_at,
             'poly_coeffs_k': [round(float(c), 4) for c in poly_coeffs] if 'poly_coeffs' in locals() else [0, 0, 0],
             'exp_move': exp_move,
             'dividend_yield': q,

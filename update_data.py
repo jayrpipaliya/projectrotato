@@ -4,11 +4,12 @@ import json
 import os
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import data_manager
 import durable_storage
-from market_publication import restore_market
+from market_publication import read_publication, restore_market
 
 
 @contextmanager
@@ -60,13 +61,100 @@ def refresh_dashboard(tickers=None):
         }
 
 
-def refresh_opportunities():
-    from opportunities_engine import OPPORTUNITIES_FILE, scan_volatility_opportunities
+def refresh_ticker(ticker, *, force=True):
+    """Refresh just the selected price history through the same atomic publisher."""
+    runtime = Path(data_manager.PROCESSED_DIR)
+    with refresh_lock("market-refresh"):
+        restore_market(runtime, force=True)
+        frame = data_manager.load_ticker_data(ticker)
+        origin = data_manager.current_publication().get("assets", {}).get(ticker, {})
+        completed = data_manager.last_completed_session()
+        target = data_manager.latest_available_session()
+        if not force and not frame.empty:
+            last = frame["Date"].iloc[-1]
+            if last >= target and not (origin.get("intraday") and last <= completed):
+                return {"message": f"{ticker} is already current.", "last_date": last.date().isoformat()}
+        result = data_manager.sync_tickers_batch([ticker])[0]
+        if result.get("status") != "updated":
+            raise ValueError(result.get("error", "Provider did not return updated data"))
+        return {"message": f"{ticker} history updated.", "last_date": result["last_date"]}
+
+
+def refresh_price_group(tickers, label, *, force=True):
+    """Publish a group of related price histories together."""
+    with refresh_lock("market-refresh"):
+        restore_market(Path(data_manager.PROCESSED_DIR), force=True)
+        target = data_manager.latest_available_session()
+        completed = data_manager.last_completed_session()
+        assets = data_manager.current_publication().get("assets", {})
+        if not force and all(
+            ticker in assets and assets[ticker].get("as_of", "") >= target.date().isoformat() and
+            not (assets[ticker].get("intraday") and assets[ticker]["as_of"] <= completed.date().isoformat())
+            for ticker in tickers
+        ):
+            return {"message": f"{label} price histories are already current.", "last_date": target.date().isoformat()}
+        rows = data_manager.sync_tickers_batch(tickers)
+        published = [row for row in rows if row.get("status") == "updated"]
+        warnings = [f"{row['ticker']}: {row['error']}" for row in rows if "error" in row]
+        if not published:
+            raise ValueError(f"No updated {label} price histories were available")
+        return {"message": f"Updated {len(published)} of {len(tickers)} price histories.",
+                "updated_count": len(published), "warnings": warnings,
+                "last_date": min(row["last_date"] for row in published)}
+
+
+def refresh_mag7(*, force=True):
+    return refresh_price_group(data_manager.MAG_7 + ["QQQ"], "Magnificent 7 and QQQ", force=force)
+
+
+def refresh_ratios(*, force=True):
+    tickers = list(dict.fromkeys(ticker for pair in data_manager.SYNTHETIC_RATIO_PAIRS.values() for ticker in pair))
+    return refresh_price_group(tickers, "ratio benchmark", force=force)
+
+
+def refresh_opportunities(*, include_payload=False):
+    from opportunities_engine import _opportunities_file, scan_volatility_opportunities
 
     with refresh_lock("opportunities-refresh"):
+        runtime = Path(data_manager.PROCESSED_DIR)
+        restore_market(runtime, force=True)
+        blob_token = durable_storage.get_blob_token()
+        if os.environ.get("VERCEL") and not blob_token:
+            raise OSError("Durable opportunities storage is not configured")
+        previous_blob = None
+        previous_etag = None
+        previous_timestamp = 0
+        if blob_token:
+            previous_blob = next((row for row in durable_storage.blob_list("opportunities.json")
+                                  if row.get("pathname") == "opportunities.json"), None)
+            if previous_blob:
+                previous = durable_storage.blob_get(previous_blob["url"], with_etag=True)
+                if not previous or not previous[1]:
+                    raise OSError("Could not read the previous opportunities publication")
+                previous_timestamp = json.loads(previous[0]).get("scan_timestamp", 0)
+                previous_etag = previous[1]
         started = int(time.time())
         marks = {}
-        result = scan_volatility_opportunities(save=False, iv_marks=marks)
+        context = data_manager.market_read_version.set(read_publication(runtime))
+        try:
+            result = scan_volatility_opportunities(save=False, iv_marks=marks, force_refresh=True, allow_cached_fallback=False)
+        finally:
+            data_manager.market_read_version.reset(context)
+        if not isinstance(result, dict) or not result.get("opportunities") or result.get("scan_timestamp", 0) < started or result["scan_timestamp"] <= previous_timestamp:
+            raise OSError("No new opportunities scan was available")
+        result["publication"] = {"storage": "vercel_blob" if blob_token else "local", "published_at": datetime.now(timezone.utc).isoformat()}
+        content = json.dumps(result, allow_nan=False).encode("utf-8")
+        if blob_token and not durable_storage.blob_put("opportunities.json", content, "application/json",
+                                                     overwrite=bool(previous_blob), if_match=previous_etag):
+            raise OSError("Opportunities publication failed or another scan published first")
+        warnings = []
+        try:
+            durable_storage.write_atomic(_opportunities_file(), content)
+        except OSError:
+            if not blob_token:
+                raise
+            warnings.append("The local scan cache could not be written. The shared publication is available.")
+        saved_marks = 0
         if marks:
             from gamma_tracker import get_market_session_date
 
@@ -75,16 +163,21 @@ def refresh_opportunities():
             mark_content = json.dumps({
                 "session": session, "source": "yfinance_atm_iv", "captured_at": started, "marks": marks
             }, allow_nan=False).encode("utf-8")
-            if durable_storage.get_blob_token() and not durable_storage.blob_put(key, mark_content, "application/json"):
-                raise OSError("Could not publish constant-maturity IV marks")
-            durable_storage.write_atomic(Path(data_manager.PROCESSED_DIR) / key, mark_content)
-        if result.get("scan_timestamp", 0) < started:
-            raise OSError("No new opportunities scan was available")
-        content = json.dumps(result, allow_nan=False).encode("utf-8")
-        if durable_storage.get_blob_token() and not durable_storage.blob_put("opportunities.json", content, "application/json"):
-            raise OSError("Could not publish opportunities scan")
-        durable_storage.write_atomic(OPPORTUNITIES_FILE, content)
-        return {"message": "Opportunities scan finished.", "as_of": result.get("scan_date"), "iv_mark_tickers": len(marks)}
+            if blob_token and not durable_storage.blob_put(key, mark_content, "application/json"):
+                warnings.append("Constant-maturity IV marks could not be published.")
+            else:
+                try:
+                    durable_storage.write_atomic(runtime / key, mark_content)
+                    saved_marks = len(marks)
+                except OSError:
+                    warnings.append("The local constant-maturity IV cache could not be written.")
+                    if blob_token:
+                        saved_marks = len(marks)
+        response = {"message": "Opportunities scan published.", "as_of": result.get("scan_date"),
+                    "iv_mark_tickers": saved_marks, "warnings": warnings}
+        if include_payload:
+            response["payload"] = result
+        return response
 
 
 def _overview_asset_entry(metrics: dict, origin: dict) -> dict | None:

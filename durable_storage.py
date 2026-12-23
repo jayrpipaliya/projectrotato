@@ -156,12 +156,12 @@ def persist_gamma_history(runtime_dir: Path):
     return False
 
 
-def restore_auxiliary(runtime_dir: Path, prefix: str):
+def restore_auxiliary(runtime_dir: Path, prefix: str, *, force=False):
     if not get_blob_token():
         return
     with _restore_lock:
         now = monotonic()
-        if now < _restore_checks.get(prefix, 0):
+        if not force and now < _restore_checks.get(prefix, 0):
             return
         _restore_checks[prefix] = now + 900
     for row in blob_list(prefix):
@@ -181,9 +181,15 @@ def restore_auxiliary(runtime_dir: Path, prefix: str):
         if not content:
             continue
         try:
-            if target.exists() and name == "opportunities.json":
-                previous = json.loads(target.read_bytes())
-                if json.loads(content)["scan_timestamp"] <= previous.get("scan_timestamp", 0):
+            if name == "opportunities.json":
+                incoming = json.loads(content)
+                if not incoming.get("opportunities") or not incoming.get("scan_timestamp"):
+                    continue
+                try:
+                    previous = json.loads(target.read_bytes()) if target.exists() else {}
+                except (OSError, ValueError):
+                    previous = {}
+                if previous.get("opportunities") and incoming["scan_timestamp"] <= previous.get("scan_timestamp", 0):
                     continue
             write_atomic(target, content)
         except (KeyError, OSError, ValueError):

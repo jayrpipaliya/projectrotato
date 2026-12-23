@@ -51,6 +51,17 @@ def clean_json(obj):
     encoded = json.dumps(obj, default=lambda x: int(x) if isinstance(x, np.integer) else float(x) if isinstance(x, np.floating) else str(x))
     return json.loads(encoded, parse_constant=lambda _: None)
 
+
+def price_history_rows(frame):
+    columns = ["Date", "Open", "High", "Low", "Close", "Volume"]
+    if not set(columns).issubset(frame.columns):
+        return []
+    return [
+        [date.strftime("%Y-%m-%d"), *map(float, values)]
+        for date, *values in frame[columns].tail(520).itertuples(index=False, name=None)
+        if all(math.isfinite(float(value)) for value in values)
+    ]
+
 _CACHE = {}
 
 def get_cached_analysis():
@@ -156,6 +167,45 @@ def api_confluence(scope: str = Query("core")):
     return clean_json(get_cached_confluence(scope))
 
 
+@app.get("/api/mag7-flow")
+def api_mag7_flow():
+    """Return the diagnostics and return series from a single pinned market publication."""
+    tickers = MAG_7 + ["QQQ"]
+    frames = {ticker: load_ticker_data(ticker) for ticker in tickers}
+    if any(frame.empty or not {"Date", "Close"}.issubset(frame.columns) for frame in frames.values()):
+        return JSONResponse({"error": "A complete Magnificent 7 and QQQ price history is unavailable."}, status_code=503)
+
+    common = set.intersection(*(set(frame["Date"]) for frame in frames.values()))
+    dates = sorted(common)[-100:]
+    if len(dates) < 2:
+        return JSONResponse({"error": "Not enough shared trading sessions."}, status_code=503)
+
+    as_of = dates[-1]
+    manifest = data_manager.current_publication()
+    assets = manifest.get("assets", {})
+    completed = data_manager.last_completed_session()
+    target = data_manager.latest_available_session()
+    latest_dates = {ticker: frame["Date"].max() for ticker, frame in frames.items()}
+    lagging = [ticker for ticker, latest in latest_dates.items() if latest < target or
+               (assets.get(ticker, {}).get("intraday") and latest <= completed)]
+    status = ("stale" if as_of < completed or any(assets.get(ticker, {}).get("intraday") and latest_dates[ticker] <= completed for ticker in tickers)
+              else "intraday" if as_of > completed else "current")
+    if status == "current" and any(assets.get(ticker, {}).get("source") != "yfinance" for ticker in tickers):
+        status = "saved"
+    metrics = {ticker: compute_all_metrics(frames[ticker].loc[frames[ticker]["Date"] <= as_of]) for ticker in MAG_7}
+    history = {
+        ticker: [{"date": date.date().isoformat(), "close": float(close)}
+                 for date, close in frame.set_index("Date")["Close"].reindex(dates).items()]
+        for ticker, frame in frames.items()
+    }
+    return clean_json({"metrics": metrics, "history": history, "freshness": {
+        "source": "published_market_history", "status": status, "as_of": as_of.date().isoformat(),
+        "expected_session": target.date().isoformat(), "refresh_needed": bool(lagging),
+        "lagging_tickers": lagging, "snapshot_id": manifest.get("snapshot_id"),
+        "published_at": manifest.get("published_at"),
+    }})
+
+
 @app.get("/api/confluence/{ticker}/study")
 def api_confluence_study(ticker: str):
     symbol = ticker.upper()
@@ -171,12 +221,9 @@ def api_confluence_study(ticker: str):
     return study
 
 
-@app.get("/api/ratio/{ratio_name}")
-def api_ratio(ratio_name: str):
-    key = ratio_name.upper().replace("/", "_")
-    if key not in {"SPY_RSP", "QQQ_RSP", "IWM_QQQ"}:
-        return {"error": "Ratio not found"}
-    df = load_ticker_data(key)
+def ratio_payload(key, histories):
+    numerator, denominator = data_manager.SYNTHETIC_RATIO_PAIRS[key]
+    df = data_manager.synthetic_ratio_frame(histories[numerator], histories[denominator])
     if df.empty:
         return {"error": "Ratio not found"}
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
@@ -186,6 +233,18 @@ def api_ratio(ratio_name: str):
     df["Lower2"] = df["EMA50"] - 2 * df["STD50"]
     sub = df.iloc[-500:].copy()
     sub["Date"] = sub["Date"].dt.strftime("%Y-%m-%d")
+    as_of = sub["Date"].iloc[-1]
+    manifest = data_manager.current_publication()
+    assets = manifest.get("assets", {})
+    completed = data_manager.last_completed_session().date().isoformat()
+    target = data_manager.latest_available_session().date().isoformat()
+    lagging = [ticker for ticker in (numerator, denominator)
+               if histories[ticker]["Date"].max().date().isoformat() < target or
+               (assets.get(ticker, {}).get("intraday") and histories[ticker]["Date"].max().date().isoformat() <= completed)]
+    status = ("stale" if as_of < completed or (as_of <= completed and any(assets.get(ticker, {}).get("intraday") for ticker in (numerator, denominator)))
+              else "intraday" if as_of > completed else "current")
+    if status == "current" and any(assets.get(ticker, {}).get("source") != "yfinance" for ticker in (numerator, denominator)):
+        status = "saved"
     return clean_json({
         "dates": sub["Date"].tolist(),
         "close": [round(float(v), 4) for v in sub["Close"]],
@@ -194,11 +253,34 @@ def api_ratio(ratio_name: str):
         "sma50": [round(float(v), 4) if v == v else None for v in sub["EMA50"]],
         "upper2": [round(float(v), 4) if v == v else None for v in sub["Upper2"]],
         "lower2": [round(float(v), 4) if v == v else None for v in sub["Lower2"]],
-        "study": study_ratio_setups(key, df),
+        "study": study_ratio_setups(key, df, histories=histories),
+        "summary": compute_ratio_analytics(key, ratio=df),
+        "freshness": {"source": "calculated_ratio", "status": status, "as_of": as_of,
+                      "expected_session": target, "refresh_needed": bool(lagging), "lagging_tickers": lagging,
+                      "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")},
     })
 
+@app.get("/api/ratio/{ratio_name}")
+def api_ratio(ratio_name: str):
+    key = ratio_name.upper().replace("/", "_")
+    if key not in data_manager.SYNTHETIC_RATIO_PAIRS:
+        return {"error": "Ratio not found"}
+    histories = {ticker: load_ticker_data(ticker) for ticker in data_manager.SYNTHETIC_RATIO_PAIRS[key]}
+    return ratio_payload(key, histories)
+
+
+@app.get("/api/ratio-rotations")
+def api_ratio_rotations():
+    tickers = dict.fromkeys(ticker for pair in data_manager.SYNTHETIC_RATIO_PAIRS.values() for ticker in pair)
+    histories = {ticker: load_ticker_data(ticker) for ticker in tickers}
+    ratios = {key.replace("_", "/"): ratio_payload(key, histories) for key in data_manager.SYNTHETIC_RATIO_PAIRS}
+    if any(ratio.get("error") for ratio in ratios.values()):
+        return JSONResponse({"error": "A complete set of ratio histories is unavailable."}, status_code=503)
+    return {"ratios": ratios}
+
+
 @app.get("/api/ticker/{ticker}")
-def api_ticker(ticker: str, horizon: str = Query("All Historical Data")):
+def api_ticker(ticker: str, horizon: str = Query("All Historical Data"), include_ohlc: bool = False):
     t_up = ticker.upper()
     df = load_ticker_data(t_up)
     if df.empty:
@@ -265,10 +347,27 @@ def api_ticker(ticker: str, horizon: str = Query("All Historical Data")):
         
     sub = df.iloc[-lookback:].copy()
     sub["Date"] = sub["Date"].dt.strftime("%Y-%m-%d")
-    
+
+    as_of = sub["Date"].iloc[-1]
+    manifest = data_manager.current_publication()
+    origin = manifest.get("assets", {}).get(t_up, {})
+    completed = data_manager.last_completed_session().date().isoformat()
+    target = data_manager.latest_available_session().date().isoformat()
+    source = origin.get("source", "legacy_csv")
+    needs_refresh = as_of < target or bool(origin.get("intraday") and as_of <= completed)
+    status = ("stale" if as_of < completed or (origin.get("intraday") and as_of <= completed) else "intraday" if as_of > completed else
+              "current" if source == "yfinance" else "saved")
+    freshness = {**origin, "source": source, "as_of": as_of, "status": status,
+                 "refresh_needed": needs_refresh, "expected_session": target,
+                 "snapshot_id": manifest.get("snapshot_id"), "published_at": manifest.get("published_at")}
+    ohlc = {}
+    if include_ohlc:
+        ohlc["ohlc_rows"] = price_history_rows(df)
     return clean_json({
         "ticker": ticker.upper(),
         "metrics": metrics,
+        "freshness": freshness,
+        **ohlc,
         "dates": sub["Date"].tolist(),
         "close": [round(float(v), 2) for v in sub["Close"]],
         "ema20": [round(float(v), 2) for v in sub["EMA20"]],
@@ -414,7 +513,7 @@ def api_options_forward(ticker: str, payload: ForwardPairRequest):
 
 
 @app.get("/api/options/{ticker}")
-def api_options(ticker: str, direction: str = Query(None), side: str = Query(None), expiration: str = Query(None)):
+def api_options(ticker: str, direction: str = Query(None), side: str = Query(None), expiration: str = Query(None), refresh: bool = False):
     try:
         t_up = ticker.upper()
         from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, constant_maturity_iv, fetch_term_structure
@@ -422,7 +521,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         hvs = compute_realized_volatilities(df_hist, ticker_symbol=t_up)
         clean_hv = float(hvs.get('HV_30_clean', hvs.get('HV_30', 20.0)))
         hv_1y = float(hvs.get('HV_252', hvs.get('HV_1Y', 20.0)))
-        term_df, spot_price, next_earnings = fetch_term_structure(t_up, hvs_dict=hvs, hv_benchmark=clean_hv)
+        term_df, spot_price, next_earnings = fetch_term_structure(t_up, hvs_dict=hvs, hv_benchmark=clean_hv, force_refresh=refresh)
         if term_df.empty or spot_price is None:
             return {"error": f"Live options data not available for {t_up}"}
             
@@ -514,10 +613,10 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         else:
             chosen_exp = valid_exps[0]
             
-        smile = analyze_smile_and_skew(t_up, chosen_exp, spot_price)
+        smile = analyze_smile_and_skew(t_up, chosen_exp, spot_price, force_refresh=refresh)
         smile_payload = None
         if smile:
-            metrics = smile.get('metrics', {})
+            metrics = dict(smile.get('metrics', {}))
             try:
                 exps = term_df['Expiration'].tolist()
                 if chosen_exp in exps:
@@ -546,6 +645,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
 
             smile_payload = {
                 "expiration": chosen_exp,
+                "fetched_at": smile.get("fetched_at"),
                 "dte": smile['dte'],
                 "exp_move": round(smile['exp_move'], 2),
                 "metrics": metrics,
@@ -654,10 +754,13 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
 
         issued_at = int(time.time())
         forward_snapshot = _sign_forward_snapshot(t_up, enriched_chains, issued_at)
+        history = price_history_rows(df_hist)
         return clean_json({
             "ticker": t_up,
             "freshness": {"source": "yfinance_options_chain", "status": "estimated",
-                          "fetched_at": datetime.fromtimestamp(issued_at, timezone.utc).isoformat()},
+                          "fetched_at": term_df.attrs.get("fetched_at")},
+            "price_history": history,
+            "price_history_as_of": history[-1][0] if history else None,
             "spot_price": round(spot_price, 2),
             "next_earnings": next_earnings.strftime("%b %d, %Y") if next_earnings else None,
             "clean_hv": round(clean_hv, 2),
@@ -677,7 +780,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         return {"error": str(e)}
 
 @app.get("/api/options/{ticker}/smile")
-def api_options_smile(ticker: str, expiration: str = Query(...), direction: str = Query(None), side: str = Query(None), spot: float = Query(None)):
+def api_options_smile(ticker: str, expiration: str = Query(...), direction: str = Query(None), side: str = Query(None), spot: float = Query(None), refresh: bool = False):
     try:
         t_up = ticker.upper()
         from options_engine import analyze_smile_and_skew
@@ -687,11 +790,11 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
             t = yf.Ticker(t_up)
             spot_price = float(t.fast_info.last_price or t.fast_info.previous_close)
                 
-        smile = analyze_smile_and_skew(t_up, expiration, spot_price)
+        smile = analyze_smile_and_skew(t_up, expiration, spot_price, force_refresh=refresh)
         if not smile:
             return {"error": f"Could not construct volatility smile for {expiration}"}
             
-        metrics = smile.get('metrics', {})
+        metrics = dict(smile.get('metrics', {}))
         try:
             from options_engine import fetch_term_structure
             term_df, _, _ = fetch_term_structure(t_up)
@@ -723,6 +826,7 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
             "spot_price": round(spot_price, 2),
             "smile": {
                 "expiration": expiration,
+                "fetched_at": smile.get("fetched_at"),
                 "dte": smile['dte'],
                 "exp_move": round(smile['exp_move'], 2),
                 "metrics": metrics,
@@ -739,30 +843,25 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
 @app.get("/api/opportunities")
 def api_opportunities(refresh: bool = False):
     try:
-        from opportunities_engine import _read_cached_opportunities, get_opportunities_data, scan_volatility_opportunities
+        from opportunities_engine import _read_cached_opportunities, get_opportunities_data
         if refresh:
-            started = int(time.time())
-            payload = scan_volatility_opportunities()
-            if not payload:
-                return JSONResponse({"error": "No published opportunities scan is available."}, status_code=503)
-            timestamp = payload.get("scan_timestamp")
-            is_fresh = bool(timestamp and timestamp >= started)
-            return {**payload, "freshness": {
-                "source": "live_scan" if is_fresh else "saved_scan",
-                "as_of": datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
-                "status": "current" if is_fresh else ("stale" if not timestamp or time.time() - timestamp > 86400 else "saved"),
-            }}
-
-        payload = _read_cached_opportunities() if os.environ.get("VERCEL") else get_opportunities_data(force_refresh=False)
+            from update_data import refresh_opportunities
+            result = refresh_opportunities(include_payload=True)
+            payload = result["payload"]
+        else:
+            payload = _read_cached_opportunities() if os.environ.get("VERCEL") else get_opportunities_data(force_refresh=False)
         if not payload:
             return JSONResponse({"error": "No published opportunities scan is available."}, status_code=503)
-        timestamp = payload.get("scan_timestamp")
+        timestamp = payload.get("completed_timestamp") or payload.get("scan_timestamp")
         return {**payload, "freshness": {
-            "source": "saved_scan", "as_of": datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
-            "status": "stale" if not timestamp or time.time() - timestamp > 86400 else "saved",
+            "source": "live_scan" if refresh else "saved_scan", "as_of": datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
+            "status": "stale" if not timestamp or time.time() - timestamp > 86400 else "current",
         }}
+    except RuntimeError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
     except Exception as e:
-        return {"error": str(e)}
+        print(f"[Half Past Nine] Opportunities scan failed: {e}")
+        return JSONResponse({"error": "Could not refresh the opportunities scan. The last published scan remains available."}, status_code=503)
 
 @app.get("/api/preview/history/{ticker}")
 def api_preview_history(ticker: str):

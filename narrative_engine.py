@@ -4,12 +4,12 @@ from data_manager import load_ticker_data, SECTORS, INDEXES, MAG_7, MACRO_ASSETS
 from indicators import compute_all_metrics, summarize_historical_returns
 
 
-def study_ratio_setups(ratio_name: str, ratio: pd.DataFrame) -> dict:
+def study_ratio_setups(ratio_name: str, ratio: pd.DataFrame, *, histories=None) -> dict:
     numerator, denominator = ratio_name.upper().split("_")
     legs = []
     as_of = ratio["Date"].iloc[-1]
     for ticker in (numerator, denominator):
-        prices = load_ticker_data(ticker)
+        prices = load_ticker_data(ticker) if histories is None else histories[ticker]
         if prices.empty:
             continue
         aligned = ratio[["Date"]].merge(prices[["Date", "Close"]], on="Date", how="inner")
@@ -40,9 +40,9 @@ def study_ratio_setups(ratio_name: str, ratio: pd.DataFrame) -> dict:
         events.append({"label": label, **summarize_historical_returns(outcomes.iloc[starts])})
     return {"horizon": horizon, "legs": legs, "events": events}
 
-def compute_ratio_analytics(ratio_name: str) -> dict:
+def compute_ratio_analytics(ratio_name: str, *, ratio=None) -> dict:
     """Computes price, 5D/20D trend, 20 EMA, 50 EMA, and actionable states for synthetic pairs."""
-    df = load_ticker_data(ratio_name)
+    df = load_ticker_data(ratio_name) if ratio is None else ratio
     if df.empty or len(df) < 50:
         return {}
 

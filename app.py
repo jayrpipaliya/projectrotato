@@ -65,9 +65,10 @@ app = FastAPI(title="Half Past Nine Preview API")
 async def pin_market_publication(request: Request, call_next):
     if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/"):
         return await call_next(request)
-    await run_in_threadpool(restore_market, runtime)
+    price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/")) or request.url.path in {"/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
+    await run_in_threadpool(restore_market, runtime, force=price_history_read)
     if request.url.path == "/api/opportunities":
-        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json")
+        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json", force=True)
     elif gamma_route := re.match(r"^/api/gamma/([A-Za-z0-9.\-]{1,15})(?:/|$)", request.url.path):
         await run_in_threadpool(durable_storage.restore_auxiliary, runtime, f"gamma/{gamma_route[1].upper()}/")
     context = data_manager.market_read_version.set(read_publication(runtime))
@@ -78,7 +79,7 @@ async def pin_market_publication(request: Request, call_next):
 
 
 READ_PATHS = {
-    "/api/market-data", "/api/confluence", "/api/confluence/{ticker}/study", "/api/ratio/{ratio_name}",
+    "/api/market-data", "/api/mag7-flow", "/api/confluence", "/api/confluence/{ticker}/study", "/api/ratio/{ratio_name}", "/api/ratio-rotations",
     "/api/ticker/{ticker}", "/api/gamma/{ticker}", "/api/gamma/{ticker}/shift",
     "/api/gamma/{ticker}/heatmap", "/api/gamma/{ticker}/oi-history",
     "/api/gamma/{ticker}/history",
@@ -173,6 +174,52 @@ def sync_yfinance(request: Request):
     return _run_market_refresh()
 
 
+@app.post("/api/preview/sync-ticker/{ticker}")
+def sync_ticker(request: Request, ticker: str, force: bool = True):
+    if not (is_ui_sync_request(request) or authorized_refresh(request)):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    ticker = ticker.upper()
+    if ticker not in data_manager.get_available_tickers() or not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", ticker):
+        return JSONResponse({"message": "Ticker not found."}, status_code=404)
+    from update_data import refresh_ticker
+
+    try:
+        return refresh_ticker(ticker, force=force)
+    except RuntimeError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    except (OSError, ValueError) as exc:
+        print(f"[Half Past Nine] {ticker} refresh failed: {exc}")
+        return JSONResponse({"message": f"{ticker} refresh failed. The last published history remains available."}, status_code=503)
+
+
+@app.post("/api/preview/sync-mag7")
+def sync_mag7(request: Request, force: bool = True):
+    if not (is_ui_sync_request(request) or authorized_refresh(request)):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    from update_data import refresh_mag7
+    try:
+        return refresh_mag7(force=force)
+    except RuntimeError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    except (OSError, ValueError) as exc:
+        print(f"[Half Past Nine] Magnificent 7 refresh failed: {exc}")
+        return JSONResponse({"message": "Magnificent 7 refresh failed. The last published histories remain available."}, status_code=503)
+
+
+@app.post("/api/preview/sync-ratios")
+def sync_ratios(request: Request, force: bool = True):
+    if not (is_ui_sync_request(request) or authorized_refresh(request)):
+        return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
+    from update_data import refresh_ratios
+    try:
+        return refresh_ratios(force=force)
+    except RuntimeError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    except (OSError, ValueError) as exc:
+        print(f"[Half Past Nine] Ratio refresh failed: {exc}")
+        return JSONResponse({"message": "Ratio refresh failed. The last published histories remain available."}, status_code=503)
+
+
 def _run_market_refresh():
     from update_data import refresh_dashboard, update_public_snapshot
     try:
@@ -197,7 +244,6 @@ def sync_opportunities(request: Request):
         return JSONResponse({"message": "Refresh authorization required."}, status_code=401)
     from update_data import refresh_opportunities
     try:
-        restore_market(runtime, force=True)
         return refresh_opportunities()
     except RuntimeError as exc:
         return JSONResponse({"message": str(exc)}, status_code=409)

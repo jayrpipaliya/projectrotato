@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import time
 import zipfile
@@ -34,6 +35,9 @@ def publication_dir(runtime: Path, snapshot_id: str):
 
 
 def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session: str, previous: dict):
+    blob_token = get_blob_token()
+    if os.environ.get("VERCEL") and not blob_token:
+        raise OSError("Durable market storage is not configured")
     snapshot_id = uuid4().hex
     manifest = {
         "snapshot_id": snapshot_id,
@@ -47,7 +51,7 @@ def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session
         for name, content in files.items():
             archive.writestr(name, content)
             write_atomic(directory / name, content)
-    if get_blob_token():
+    if blob_token:
         uploaded = blob_put(f"market/versions/{snapshot_id}.zip", bundle.getvalue(), "application/zip")
         if not uploaded or not uploaded.get("url"):
             raise OSError("Could not upload the completed market snapshot")
