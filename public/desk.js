@@ -7,7 +7,7 @@ const signed = (n, unit = '%') => Number.isFinite(n) ? (n >= 0 ? '+' : '−') + 
 const tone = n => n >= 0 ? 'up' : 'down';
 const safe = v => String(v ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const names = {SPY:'S&P 500',QQQ:'Nasdaq 100',IWM:'Russell 2000',NVDA:'NVIDIA',DIA:'Dow Jones',RSP:'S&P 500 Equal Weight',GLD:'Gold',TLT:'Long Treasuries',SMH:'Semiconductors'};
-const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',developer:'Developer Profile'};
+const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',developer:'About the Creator'};
 const oppsSelection = {horizon:'All', regime:'All', sort:'discount', ticker:'All'};
 const selectedExpiryByTicker = new Map();
 const expandedOppTickers = new Set();
@@ -712,7 +712,7 @@ function opportunitiesPage() {
       leap ? '<span class="vol-regime-pill" style="color:var(--green)">'+leap.ratio_clean+'× Clean HV ('+signed(leap.vrp_clean,' pp')+')</span><small>Contract IV '+leap.atm_iv+'% vs Realized '+leap.clean_hv+'%</small>' : 'None', 
       'low',
       leap ? 'data-opp-target="contract" data-ticker="'+leap.ticker+'" data-exp="'+leap.expiration+'"' : ''),
-    tile('Double Edge Confluence', 
+    tile('Half Past Nine Confluence',
       conf ? '<strong>'+conf.ticker+' '+conf.expiration+'</strong>' : '—', 
       conf ? '<span class="vol-regime-pill" style="color:#38bdf8">Bias +'+conf.bias_score+' · '+conf.ratio_clean+'× HV</span><small>'+conf.bias_label+' Trend · '+signed(conf.term_spread,' pp')+' Front Skew</small>' : 'None', 
       'low',
@@ -738,7 +738,7 @@ function opportunitiesPage() {
     ['discount', 'Relative Discounts (IV < HV)'],
     ['inversion', 'Inverted (Back IV < Front IV)'],
     ['low_vol', 'IV at or below the RV median'],
-    ['double', 'Double Edge Prime']
+    ['double', 'Half Past Nine Prime']
   ];
 
   const regimeButtons = '<div class="gamma-ranges controls" aria-label="Strategy regime filter">'
@@ -810,7 +810,9 @@ function opportunitiesPage() {
       low_vol:'Front or contract IV at or below the historical realized-vol median',
       double_edge:'IV below recent realized volatility and front or contract IV at or below the historical realized-vol median'
     }[o.opportunity_type];
-    const typeBadge = o.opportunity_type==='low_vol'?'IV at or below the RV median':o.type_badge || (o.ratio_clean < 1.0 ? 'Relative Discount' : 'Fair Value');
+    const typeBadge = o.opportunity_type==='low_vol'?'IV at or below the RV median':
+      o.opportunity_type==='double_edge'?'Half Past Nine Prime':
+      o.type_badge || (o.ratio_clean < 1.0 ? 'Relative Discount' : 'Fair Value');
     const typeBadgeBg = o.opportunity_type === 'double_edge' ? 'rgba(0, 245, 160, 0.2)' :
                          o.opportunity_type === 'relative_discount' ? 'rgba(56, 189, 248, 0.15)' :
                          o.opportunity_type === 'low_vol' ? 'rgba(168, 85, 247, 0.15)' : 'rgba(234, 179, 8, 0.15)';
@@ -1645,7 +1647,7 @@ function developerPage() {
         + linkedinIcon + '<span>View LinkedIn Profile</span> ↗'
       + '</a>'
     + '</div>'
-    + stat('Developer', 'Jay R. Pipaliya')
+    + stat('Creator', 'Jay R. Pipaliya')
     + stat('Location', 'Sayreville, NJ')
     + stat('Metro', 'New York City')
     + stat('Email', '<a href="mailto:jayrpipaliya@gmail.com" class="jump" style="margin-top:0">jayrpipaliya@gmail.com</a>')
@@ -1668,7 +1670,7 @@ function developerPage() {
   const deskSpecsCard = card(
     'Architecture',
     'Desk Specifications',
-    '<p>Double Edge brings together multi-asset market data, estimated options gamma exposure, and multi-factor scores.</p>'
+    '<p>Half Past Nine brings together multi-asset market data, estimated options gamma exposure, and multi-factor scores.</p>'
     + stat('Backend Engine', 'FastAPI & Python 3.12')
     + stat('Quantitative Models', 'Estimated GEX, Skew, Confluence')
     + stat('Data Pipelines', 'Direct Market Feeds & CSV Cache')

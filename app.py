@@ -48,9 +48,9 @@ data_manager.PROCESSED_DIR = str(runtime)
 try:
     restored = durable_storage.sync_cloud_to_local(runtime, raw_writable)
     if restored > 0:
-        print(f"[Double Edge] Restored {restored} persistent files from Vercel Blob.")
+        print(f"[Half Past Nine] Restored {restored} persistent files from Vercel Blob.")
 except Exception as e:
-    print(f"[Double Edge] Cold-start cloud sync note: {e}")
+    print(f"[Half Past Nine] Cold-start cloud sync note: {e}")
 
 if STAGED:
     from legacy_dashboard import index as legacy
@@ -58,7 +58,7 @@ else:
     from api import index as legacy
 from data_manager import load_ticker_data
 
-app = FastAPI(title="Double Edge Preview API")
+app = FastAPI(title="Half Past Nine Preview API")
 
 
 @app.middleware("http")

@@ -45,7 +45,7 @@ try:
 except Exception:
     pass
 
-app = FastAPI(title="Double Edge Quantitative Market Intelligence Desk")
+app = FastAPI(title="Half Past Nine Quantitative Market Intelligence Desk")
 
 def clean_json(obj):
     encoded = json.dumps(obj, default=lambda x: int(x) if isinstance(x, np.integer) else float(x) if isinstance(x, np.floating) else str(x))

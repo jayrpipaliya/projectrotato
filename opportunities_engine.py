@@ -120,8 +120,8 @@ def _scan_single_ticker(ticker, *, marks=None):
 
             if is_discount and is_low_vol:
                 opp_type = "double_edge"
-                type_badge = "Double Edge Prime"
-                edge_tier = "Prime Double Edge (IV < HV & RV Median)"
+                type_badge = "Half Past Nine Prime"
+                edge_tier = "Prime Half Past Nine (IV < HV & RV Median)"
                 tier_tone = "mint"
                 strategy = "IV below recent realized volatility and its historical median"
             elif is_discount and is_inverted:
@@ -268,7 +268,7 @@ def scan_volatility_opportunities(universe=None, *, save=True, iv_marks=None):
     leaps.sort(key=lambda x: (x['ratio_clean'], -x['total_oi']))
     prime_leap = leaps[0] if leaps else None
 
-    # 3. Double Edge Confluence (Directional Trend Confluence + Volatility Discount)
+    # 3. Half Past Nine Confluence (Directional Trend Confluence + Volatility Discount)
     ticker_biases = {}
     try:
         from confluence_engine import compute_confluence_score
@@ -416,6 +416,11 @@ def _read_cached_opportunities():
                     best_data = d
             except Exception:
                 pass
+    if best_data:
+        for opportunity in best_data['opportunities']:
+            if opportunity.get('opportunity_type') == 'double_edge':
+                opportunity['type_badge'] = 'Half Past Nine Prime'
+                opportunity['edge_tier'] = 'Prime Half Past Nine (IV < HV & RV Median)'
     return best_data
 
 _BG_SCAN_LOCK = threading.Lock()

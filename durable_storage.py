@@ -1,4 +1,4 @@
-"""Durable cloud storage for Double Edge (Vercel Blob / local fallback)."""
+"""Durable cloud storage for Half Past Nine (Vercel Blob / local fallback)."""
 import os
 import json
 import logging
