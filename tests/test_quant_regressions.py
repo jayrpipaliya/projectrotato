@@ -799,3 +799,20 @@ class MarketPublicationTests(unittest.TestCase):
 
         self.assertEqual(res[0]["status"], "updated")
         self.assertEqual(res[0]["last_date"], "2026-12-16")
+
+    def test_incremental_refresh_retains_validated_close_omitted_by_provider(self):
+        dates = ["2026-12-21", "2026-12-22", "2026-12-23"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data_manager, "PROCESSED_DIR", tmp), patch.object(
+            market_publication, "get_blob_token", return_value=None
+        ), patch.object(data_manager, "last_completed_session", return_value=pd.Timestamp(dates[1])):
+            with patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp(dates[1])), patch.object(
+                data_manager.yf, "download", return_value=self.bars(dates[:2], [100, 101])
+            ):
+                self.assertEqual(data_manager.sync_tickers_batch(["SPY"])[0]["status"], "updated")
+            with patch.object(data_manager, "latest_available_session", return_value=pd.Timestamp(dates[2])), patch.object(
+                data_manager.yf, "download", return_value=self.bars([dates[0], dates[2]], [100, 102])
+            ):
+                result = data_manager.sync_tickers_batch(["SPY"])
+            self.assertEqual(result[0]["status"], "updated")
+            self.assertEqual(data_manager.load_ticker_data("SPY")["Close"].tolist(), [100, 101, 102])
+            self.assertTrue(market_publication.read_publication(Path(tmp))["assets"]["SPY"]["intraday"])

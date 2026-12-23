@@ -65,7 +65,7 @@ app = FastAPI(title="Half Past Nine Preview API")
 async def pin_market_publication(request: Request, call_next):
     if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/"):
         return await call_next(request)
-    price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/")) or request.url.path in {"/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
+    price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/", "/api/confluence", "/api/gamma/")) or request.url.path in {"/api/market-data", "/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
     await run_in_threadpool(restore_market, runtime, force=price_history_read)
     if request.url.path == "/api/opportunities":
         await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json", force=True)

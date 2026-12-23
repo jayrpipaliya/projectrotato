@@ -285,9 +285,14 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
                 completed_overlap = overlap[overlap <= completed_session]
                 if len(completed_overlap) and np.allclose(old_close.loc[completed_overlap], new_close.loc[completed_overlap], rtol=0.000001):
                     bar_session = target_session if (target_session > completed_session and (bars["Date"] == target_session).any()) else completed_session
-                    first_session = min(old["Date"].iloc[-1], completed_session)
-                    bars = validate_daily_bars(bars, bar_session, first_session)
-                    bars = pd.concat([old.loc[~old["Date"].isin(bars["Date"])], bars], ignore_index=True).sort_values("Date")
+                    if not (bars["Date"] == bar_session).any():
+                        raise ValueError("Provider history has missing or unexpected market sessions")
+                    # Retain previously validated closes omitted from a later incremental response.
+                    # A saved forming bar must be replaced by the provider before it can become a close.
+                    retained = old.loc[~old["Date"].isin(bars["Date"])].copy()
+                    if assets[ticker].get("intraday"):
+                        retained = retained.loc[retained["Date"] != old["Date"].iloc[-1]]
+                    bars = validate_daily_bars(pd.concat([retained, bars], ignore_index=True), bar_session)
                 else:
                     revised = yf.download([ticker], period="max", **settings)
                     rev_bars = _merge_intraday_bar(extract_yahoo_bars(revised, ticker), ticker)

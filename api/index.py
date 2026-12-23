@@ -104,12 +104,7 @@ def get_cached_confluence(scope: str = "core"):
 def api_market_data():
     market_data = get_cached_analysis()
     
-    spy_df = load_ticker_data("SPY")
-    spy_metrics = compute_all_metrics(spy_df)
-    qqq_df = load_ticker_data("QQQ")
-    qqq_metrics = compute_all_metrics(qqq_df)
-    iwm_df = load_ticker_data("IWM")
-    iwm_metrics = compute_all_metrics(iwm_df)
+    benchmarks = {ticker: compute_all_metrics(load_ticker_data(ticker)) for ticker in INDEXES}
     
     # 5-session (6-close) real price trajectory for smooth SVG sparklines
     sparklines = {}
@@ -119,10 +114,9 @@ def api_market_data():
             sparklines[sym] = [round(float(c), 2) for c in df_sym["Close"].tail(6).tolist()]
     
     last_date = "Today"
-    if not spy_df.empty and "Date" in spy_df.columns:
-        last_date = str(spy_df["Date"].iloc[-1]).split()[0]
+    if benchmarks.get("SPY", {}).get("date"):
+        last_date = benchmarks["SPY"]["date"]
 
-    benchmarks = {"SPY": spy_metrics, "QQQ": qqq_metrics, "IWM": iwm_metrics}
     manifest = data_manager.current_publication()
     expected_session = data_manager.last_completed_session().date().isoformat()
     freshness = {}

@@ -1299,7 +1299,7 @@ function biasTable(items,selected) {
     const cells=[money(m.close),'<strong class="'+biasTone(item.score)+'">'+biasPoints(item.score)+'</strong>',safe(item.bias_label),
       item.bull_count+' / 7',item.bear_count+' / 7',safe(item.flicker_status),pct(edge.win_rate_20d),
       m.rsi.toFixed(1),formatFactor(m.rvol),signed(m.dist_ema50),signed(m.drawdown_ath)];
-    return '<tr'+(selected===item.ticker?' class="bias-selected"':'')+'><th scope="row"><button data-inspect-bias="'+item.ticker+'" aria-label="Inspect '+item.ticker+' confirmations">'+item.ticker+'</button></th>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+    return '<tr'+(selected===item.ticker?' class="bias-selected"':'')+'><th scope="row"><button data-inspect-bias="'+item.ticker+'" aria-label="Inspect '+item.ticker+' confirmations">'+item.ticker+'</button> <small>'+safe(m.date||'')+'</small></th>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
   }).join('');
   return card('Asset comparison','Multi-Factor Bias Matrix','<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Scrollable bias matrix"><table class="gamma-table bias-table"><thead><tr>'+headings.map(v=>'<th scope="col">'+v+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div>');
 }
@@ -1393,7 +1393,7 @@ function flowTable(title,subtitle,tickers,mega=false) {
     const values=[money(a.close),flowChange(a.day),flowChange(a.week),flowChange(a.month),...(mega?[flowChange(m.dist_ema20)]:[]),flowChange(m.dist_ema50),
       Number.isFinite(m.rsi)?m.rsi.toFixed(1):'—',formatFactor(m.rvol),...(!mega?[signed(m.atr_stretch,' ATR')]:[]),signed(m.drawdown_ath),
       ...(mega?[Number.isFinite(edge?.win_rate_20d)?'<span title="'+edge.sample_size+' historical matches">'+pct(edge.win_rate_20d)+'</span>':'—',flowChange(edge?.median_return_20d)]:[])];
-    return '<tr><th scope="row"><button data-chart-symbol="'+t+'" aria-label="Open '+t+' price chart">'+t+'</button> <small>'+safe(namesByTicker[t])+'</small></th>'
+    return '<tr><th scope="row"><button data-chart-symbol="'+t+'" aria-label="Open '+t+' price chart">'+t+'</button> <small>'+safe(namesByTicker[t])+' · '+safe(m.date||'')+'</small></th>'
       +values.map(v=>'<td>'+v+'</td>').join('')+'<td class="flow-signal">'+safe(a.status)+'</td></tr>';
   }).filter(Boolean);
   const table='<div class="gamma-table-wrap flow-scroll" tabindex="0" role="region" aria-label="'+title+'"><table class="gamma-table flow-table"><thead><tr>'
@@ -1463,7 +1463,7 @@ function mag7Dispersion(common,series) {
 }
 function flowPage(mega) {
   const group=mega?mag7Series():null;
-  const date=mega?(mag7FlowSnapshot?.freshness?.as_of||group.common.at(-1)||data.prices.SPY.at(-1)[0]):(marketSession||data.prices.SPY.at(-1)[0]);
+  const date=mega?(mag7FlowSnapshot?.freshness?.as_of||group.common.at(-1)||data.prices.SPY.at(-1)[0]):(flowMetrics.get('SPY')?.date||data.prices.SPY.at(-1)[0]);
   const title=mega?'Magnificent 7 Flow':'Index and Sector Flow';
   const subtitle=mega?'Compare mega-cap performance, technical signals, and historical odds.':'Track index performance and rotation across sector ETFs.';
   const header=hero(mega?'Mega-cap equities':'Market rotation',title,subtitle,date,true);
@@ -1853,9 +1853,9 @@ function applyMarketResponse(payload) {
   marketNarrativeNotice=market.narrative_status==='unavailable'?market.narrative_title:'';
   const assets={...payload.benchmarks,...market.macro_assets,...market.mag7,...market.sectors};
   for(const [ticker,m] of Object.entries(assets)){
-    if(!data.overview.assets[ticker]||!Number.isFinite(m?.close)) continue;
+    if(!Number.isFinite(m?.close)) continue;
     data.overview.assets[ticker]={close:m.close,day:m.pct_1d,week:m.pct_5d,month:m.pct_20d,drawdown:m.drawdown_ath,
-      status:m.tech_status||data.overview.assets[ticker].status,freshness:payload.freshness?.[ticker]};
+      status:m.tech_status||data.overview.assets[ticker]?.status||'Unavailable',freshness:payload.freshness?.[ticker]};
     flowMetrics.set(ticker,m);
   }
   for(const [key,m] of Object.entries(market.ratios||{})){
@@ -1960,7 +1960,7 @@ function gammaSessionDate(payload,fallback) {
 async function hydrateView(page,symbol,force) {
   const requestedSession=state.gammaDate;
   if(page==='overview'||page==='sector'){
-    applyMarketResponse(await readBackend('market-data'));
+    applyMarketResponse(await readBackend('market-data',{cache:'no-store'}));
   }
   if(page==='mag7'){
     if(!force) mag7RefreshMessage='';
@@ -1989,7 +1989,7 @@ async function hydrateView(page,symbol,force) {
   }
   if(page==='bias'){
     const scope=biasSelection.scope;
-    const items=await readBackend('confluence?scope='+encodeURIComponent(scope));
+    const items=await readBackend('confluence?scope='+encodeURIComponent(scope),{cache:'no-store'});
     if(!Array.isArray(items)) throw new Error('No confluence results returned.');
     const validItems=items.filter(item=>item?.metrics?.edge_match&&Array.isArray(item.checklist)).map(item=>({
       ...item,checklist:item.checklist.map(layer=>({...layer,points:Number(layer.points)||0}))
@@ -2210,7 +2210,7 @@ function render() {
   positionNavIndicator();
   byId('crumb').textContent='WORKSPACE / '+titles[page].toUpperCase();
   let html;
-  if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and estimated gamma exposure in one workspace.',(marketSession||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
+  if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and estimated gamma exposure in one workspace.',(data.overview.assets.SPY?.freshness?.as_of||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
   if(page==='charts') html=tickerExplorer(date);
   if(page==='ratios') html=ratioPage();
   if(page==='volatility') html=volatilityPage(date);
@@ -2468,7 +2468,9 @@ async function requestPreviewSync(source) {
   const response=await fetch('/api/preview/sync-'+source,{method:'POST',headers:{'X-Preview-Sync':'1'}});
   const result=await response.json();
   if(result.last_date) setMarketSession(result.last_date);
-  return {ok:response.ok,message:result.message||'The preview server could not complete the sync.',last_date:result.last_date};
+  const message=result.message||'The preview server could not complete the sync.';
+  const warnings=Array.isArray(result.warnings)?result.warnings:[];
+  return {ok:response.ok,message:message+(warnings.length?' '+warnings.length+' warnings: '+warnings.map(warning=>warning.split(':')[0]).join(', ')+'.':''),last_date:result.last_date};
 }
 
 async function syncPreview(source) {
