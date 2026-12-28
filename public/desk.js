@@ -1951,10 +1951,10 @@ function tickerExplorer(date) {
 }
 function ratioRows(pair) {
   const [base,denominator]=pair.split('/');
-  const other=new Map(data.prices[denominator].map(row=>[row[0],row[4]]));
+  const other=new Map((data.prices[denominator]||[]).filter(row=>Number.isFinite(row[4])&&row[4]>0).map(row=>[row[0],row[4]]));
   let e20,e50;
   const window=[];
-  return data.prices[base].filter(row=>other.has(row[0])).map(([date,,,,close],i)=>{
+  return (data.prices[base]||[]).filter(row=>Number.isFinite(row[4])&&row[4]>0&&other.has(row[0])).map(([date,,,,close],i)=>{
     const value=close/other.get(date);
     e20=i?e20+2/21*(value-e20):value;
     e50=i?e50+2/51*(value-e50):value;
@@ -2019,15 +2019,15 @@ function ratioPage() {
     +stat('+2σ upper band',fmt(latestRow.upper),'down')
     +stat('−2σ lower band',fmt(latestRow.lower),'up')
     +stat('2σ band position',Number.isFinite(bandPct)?pct(bandPct):'—','amber'));
-  return head+controls+'<div class="grid rotation-grid in">'+card('500-session view',pair+' ratio',
+  return head+controls+'<div class="grid rotation-grid in">'+card(rows.length+'-session view',pair+' ratio',
     plotFrame('Price ratio, moving averages and two-sigma bands. Use the arrow keys to inspect sessions.',grid(y,ticks,fmt,false),chartPaths(rows,series,x,y),axis(rows,x,row=>shortYear(row.date)),true)
-    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions · Through '+safe(date)+'</span>'+chartKey(series)+'</div>',picker,'rotation-chart')
+    +'<div class="chart-note"><span>'+contracts(rows.length)+' sessions · Through '+safe(date)+' · Bands use the 50-session EMA ± twice the sample standard deviation of 50 ratio closes.</span>'+chartKey(series)+'</div>',picker,'rotation-chart')
     +'<div class="stack rotation-side">'+breadthCard(summary,summaryValues,4)+levelsCard+'</div></div>'
     +ratioStudy(pair);
 }
 
 function developerPage() {
-  const head = hero('System Architect & Creator', 'Jay R. Pipaliya', 'Lead Financial Analyst', null, true);
+  const head = hero('About the Creator', 'Jay R. Pipaliya', 'Lead Financial Analyst', null, true);
 
   const linkedinIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14m-.5 15.5v-5.3a3.26 3.26 0 0 0-3.26-3.26c-.85 0-1.84.52-2.28 1.3v-1.11h-2.79v8.37h2.79v-4.93c0-.77.62-1.4 1.39-1.4a1.4 1.4 0 0 1 1.4 1.4v4.93h2.75M6.46 10.9v8.37H9.2V10.9H6.46M7.83 6.45c-.88 0-1.6.72-1.6 1.6 0 .88.72 1.6 1.6 1.6.88 0 1.6-.72 1.6-1.6 0-.88-.72-1.6-1.6-1.6Z"/></svg>';
 
@@ -2055,16 +2055,16 @@ function developerPage() {
     '<p>Half Past Nine brings together multi-asset market data, estimated options gamma exposure, and multi-factor scores.</p>'
     + stat('Backend Engine', 'FastAPI & Python 3.12')
     + stat('Quantitative Models', 'Estimated GEX, Skew, Confluence')
-    + stat('Data Pipelines', 'Direct Market Feeds & CSV Cache')
+    + stat('Data Pipelines', 'Yahoo Finance & saved price history')
     + stat('Persistence', 'Vercel Blob Storage')
-    + stat('Interface', 'Zero-dependency Modular JS')
+    + stat('Interface', 'JavaScript')
   );
 
-  const summaryBody = '<p>Analytical and results-driven <strong>Financial Analyst</strong> with a strong background in revenue planning, financial and KPI reporting, variance analysis, and operational forecasting. Combines a solid foundation in Economics and Business Administration from Rutgers University with technical capabilities across enterprise data systems, financial modeling, and executive decision-support platforms.</p>'
-    + '<p>Proven track record of optimizing revenue pipeline tracking across 500+ client accounts, designing executive reporting models for senior leadership, and engineering quantitative tools to accelerate data-driven decision making.</p>'
-    + '<div class="dev-quote-callout">"Designed this to help validate the impossible becoming possible."</div>';
+  const summaryBody = '<p>I work in financial planning and analysis. I have tracked revenue across more than 500 client accounts and analyzed Azure Security performance at Microsoft.</p>'
+    + '<p>I built Half Past Nine to see how broadly the market participates in a rally. Are a few large companies driving the S&amp;P 500 higher? I compare SPY with its equal-weight counterpart, RSP, then check which sectors are leading.</p>'
+    + '<div class="dev-quote-callout">I used AI to help write the code. I chose the questions and defined the comparisons. For example, I kept the same 50-session window and two-standard-deviation bands on both the overview and rotation pages.</div>';
 
-  const summaryCard = card('Executive Profile', 'Professional Summary', summaryBody);
+  const summaryCard = card('Executive Profile', 'Why I built Half Past Nine', summaryBody);
 
   const experienceBody = '<div class="dev-roles">'
     + '<article class="dev-role">'

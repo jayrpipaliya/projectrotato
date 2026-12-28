@@ -230,6 +230,7 @@ def ratio_payload(key, histories):
         return {"error": "Ratio not found"}
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
     df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+    df["SMA50"] = df["Close"].rolling(50).mean()
     df["STD50"] = df["Close"].rolling(50).std()
     df["Upper2"] = df["EMA50"] + 2 * df["STD50"]
     df["Lower2"] = df["EMA50"] - 2 * df["STD50"]
@@ -252,7 +253,7 @@ def ratio_payload(key, histories):
         "close": [round(float(v), 4) for v in sub["Close"]],
         "ema20": [round(float(v), 4) if v == v else None for v in sub["EMA20"]],
         "ema50": [round(float(v), 4) if v == v else None for v in sub["EMA50"]],
-        "sma50": [round(float(v), 4) if v == v else None for v in sub["EMA50"]],
+        "sma50": [round(float(v), 4) if v == v else None for v in sub["SMA50"]],
         "upper2": [round(float(v), 4) if v == v else None for v in sub["Upper2"]],
         "lower2": [round(float(v), 4) if v == v else None for v in sub["Lower2"]],
         "study": study_ratio_setups(key, df, histories=histories),

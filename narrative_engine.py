@@ -28,7 +28,7 @@ def study_ratio_setups(ratio_name: str, ratio: pd.DataFrame, *, histories=None) 
     signals = (
         ("Upper band touch", (close >= upper) & (close.shift() < upper.shift())),
         ("Lower band touch", (close <= lower) & (close.shift() > lower.shift())),
-        ("50 EMA reclaim", (close > ema) & (close.shift() <= ema.shift())),
+        ("50 EMA reclaim", (close > ema) & (close.shift() <= ema.shift()) & (close.shift().rolling(50).count() == 50)),
     )
     outcomes = close.shift(-horizon) / close - 1
     events = []
@@ -213,7 +213,7 @@ def compute_ratio_analytics(ratio_name: str, *, ratio=None) -> dict:
         "ema50": round(curr_ema50, 4),
         "dist_ema20": round(dist_ema20, 2),
         "dist_ema50": round(dist_ema50, 2),
-        "sma50": round(curr_ema50, 4),
+        "sma50": round(float(close.iloc[-50:].mean()), 4),
         "z_score_50d": round(curr_z, 2),
         "percentile_5y": round(float(pctile_5y), 1),
         "is_stretched": abs(curr_z) >= 1.5,
