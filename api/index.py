@@ -80,7 +80,8 @@ def get_cached_confluence(scope: str = "core"):
     now = time.time()
     scope = scope if scope in {"mag7", "indexes", "sectors", "macro"} else "core"
     cache_key = f"conf_{scope}"
-    version = data_manager.current_publication().get("snapshot_id")
+    from confluence_engine import _closed_through
+    version = (data_manager.current_publication().get("snapshot_id"), _closed_through().date().isoformat())
     if (cache_key in _CACHE and _CACHE.get(f"{cache_key}_version") == version
             and now - _CACHE.get(f"{cache_key}_time", 0) < 300):
         return _CACHE[cache_key]
@@ -205,7 +206,8 @@ def api_confluence_study(ticker: str):
     symbol = ticker.upper()
     if symbol not in MAG_7 + INDEXES + SECTORS + MACRO_ASSETS:
         return JSONResponse({"error": "No bias study for this asset."}, status_code=404)
-    version = data_manager.current_publication().get("snapshot_id")
+    from confluence_engine import _closed_through
+    version = (data_manager.current_publication().get("snapshot_id"), _closed_through().date().isoformat())
     key = f"bias_study_{symbol}"
     cached = _CACHE.get(key)
     if cached and cached[0] == version and time.monotonic() < cached[1]:

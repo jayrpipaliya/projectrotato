@@ -113,7 +113,7 @@ def refresh_ratios(*, force=True):
 
 
 def refresh_opportunities(*, include_payload=False):
-    from opportunities_engine import _opportunities_file, scan_volatility_opportunities
+    from opportunities_engine import _opportunities_file, scan_volatility_opportunities, complete_empty_scan
 
     with refresh_lock("opportunities-refresh"):
         runtime = Path(data_manager.PROCESSED_DIR)
@@ -140,7 +140,8 @@ def refresh_opportunities(*, include_payload=False):
             result = scan_volatility_opportunities(save=False, iv_marks=marks, force_refresh=True, allow_cached_fallback=False)
         finally:
             data_manager.market_read_version.reset(context)
-        if not isinstance(result, dict) or not result.get("opportunities") or result.get("scan_timestamp", 0) < started or result["scan_timestamp"] <= previous_timestamp:
+        if (not isinstance(result, dict) or not (result.get("opportunities") or complete_empty_scan(result))
+                or result.get("scan_timestamp", 0) < started or result["scan_timestamp"] <= previous_timestamp):
             raise OSError("No new opportunities scan was available")
         result["publication"] = {"storage": "vercel_blob" if blob_token else "local", "published_at": datetime.now(timezone.utc).isoformat()}
         content = json.dumps(result, allow_nan=False).encode("utf-8")

@@ -63,7 +63,7 @@ def detect_rsi_divergence(df: pd.DataFrame, window: int = 20) -> str:
 
     return "None"
 
-def compute_all_metrics(df: pd.DataFrame, iv: float = None) -> dict:
+def compute_all_metrics(df: pd.DataFrame, iv: float = None, *, score_inputs=None) -> dict:
     """
     Computes complete quantitative feature set for a single ticker dataframe:
     - Realized Volatility (20D, 60D, percentile, vol ratio)
@@ -176,7 +176,19 @@ def compute_all_metrics(df: pd.DataFrame, iv: float = None) -> dict:
         tech_status = "Neutral / Consolidation"
 
     # 7. Historical Edge Match Engine
-    edge_match = find_historical_edge(df, curr_dd_ath, curr_rsi, curr_atr_stretch, curr_rvol, curr_close > curr_ema50)
+    if score_inputs is not None:
+        # Do not round indicators before comparing them with a scoring threshold.
+        score_inputs.update(close=curr_close, ema20=curr_ema20, ema50=curr_ema50, ema200=curr_ema200,
+                            rsi=curr_rsi, atr_stretch=curr_atr_stretch, rvol=curr_rvol,
+                            vol_ratio=curr_vol_ratio, drawdown_ath=curr_dd_ath, pct_5d=pct_5d,
+                            volume_ok=bool(np.isfinite(df["RVOL"].iloc[-1]) and (volume.tail(20) > 0).all()),
+                            momentum_ok=bool(np.isfinite(df["RSI"].iloc[-1]) and close.tail(15).nunique()>1),
+                            atr_ok=bool(np.isfinite(df["ATR_Stretch"].iloc[-1])),
+                            vol_ok=bool(np.isfinite(df["Vol_Ratio"].iloc[-1])))
+    edge_match = find_historical_edge(
+        df, curr_dd_ath, curr_rsi, curr_atr_stretch, curr_rvol, curr_close > curr_ema50,
+        bias_sample=score_inputs is not None,
+    )
 
     # 8. Expected Daily and Weekly Moves (1-sigma, 68% statistical probability band)
     # Uses Implied Volatility if available, or 20D Realized Volatility
@@ -255,7 +267,7 @@ def summarize_historical_returns(returns) -> dict:
     }
 
 
-def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr_stretch: float, curr_rvol: float, above_50: bool) -> dict:
+def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr_stretch: float, curr_rvol: float, above_50: bool, *, bias_sample=False) -> dict:
     """
     Scans the entire price history for similar technical setups and returns forward probabilities.
     """
@@ -267,23 +279,50 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
     dd_aths = df["Drawdown_ATH"].values
     ema50s = df["EMA50"].values
 
-    matches = []
-    atr_values = df["ATR20"].replace(0, np.nan).fillna(1.0).values
+    atr_values = df["ATR20"].replace(0, np.nan).values
     ema20_values = df["EMA20"].fillna(df["Close"]).values
 
-    # Identify match rule based on current state
-    if curr_stretch > 2.0 or curr_rsi > 70:
-        rule_name = "Overbought Exhaustion Fade (RSI > 68 or ATR Stretch > 1.8)"
+    # Identify the reference rule from the current state
+    if curr_stretch > 1.8 or curr_rsi > 68:
+        rule_name = "RSI above 68 or price more than 1.8 ATR above the 20 EMA"
         cond = (rsis > 68) | (df["ATR_Stretch"].fillna(0).values > 1.8)
     elif curr_dd < -3.0 and above_50:
-        rule_name = f"Uptrend Pullback ({round(curr_dd-2, 0)}% to {round(curr_dd+2, 0)}% Drawdown above 50 EMA)"
+        rule_name = f"Uptrend Pullback ({round(curr_dd-3, 2)}% to {round(curr_dd+2, 2)}% Drawdown above 50 EMA)"
         cond = (dd_aths <= curr_dd + 2.0) & (dd_aths >= curr_dd - 3.0) & (closes > ema50s)
     elif curr_stretch < -1.8 or curr_rsi < 35:
-        rule_name = "Oversold Washout Bounce (RSI < 35 or ATR Stretch < -1.8)"
+        rule_name = "RSI below 35 or price more than 1.8 ATR below the 20 EMA"
         cond = (rsis < 35) | (df["ATR_Stretch"].fillna(0).values < -1.8)
     else:
-        rule_name = "Trend Continuation / Value Pullback to 20 EMA"
+        rule_name = "Within 0.6 ATR of the 20 EMA and above the 50 EMA"
         cond = (np.abs(closes - ema20_values) / atr_values < 0.6) & (closes > ema50s)
+
+    if bias_sample:
+        # The score uses only the 20-session outcome. The latest eligible entry
+        # closes exactly 20 observations before the valuation close.
+        end = len(closes) - 20
+        valid = np.isfinite(closes) & (closes > 0)
+        # Each complete window has 21 positive prices, including both endpoints.
+        complete = np.convolve(valid.astype(int), np.ones(21, dtype=int), mode='valid') == 21
+        eligible = np.flatnonzero(cond[49:end] & complete[49:end]) + 49
+        starts = []
+        for index in eligible:
+            if not starts or index - starts[-1] >= 20:
+                starts.append(index)
+        entries = np.asarray(starts, dtype=int)
+        sample = closes[entries + 20] / closes[entries] - 1
+        base = np.arange(end - 1, 48, -20)
+        base = base[complete[base]]
+        summary = summarize_historical_returns(sample)
+        if len(sample):
+            summary["positive_rate"] = float((sample > 0).mean() * 100)
+            summary["median_return"] = float(np.median(sample) * 100)
+        return {
+            "matches_current": bool(cond[-1]), "rule_name": rule_name, "sample_size": summary["sample_size"],
+            "win_rate_20d": summary["positive_rate"], "median_return_20d": summary["median_return"],
+            "comparison": {"horizon": 20, "direction": "underlying_return",
+                           "baseline": summarize_historical_returns(closes[base+20] / closes[base] - 1),
+                           "analogue": summary},
+        }
 
     # We need at least 60 trading days of future data to test forward outcomes
     valid_indices = np.where(cond)[0]
@@ -298,7 +337,7 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
             last_idx = idx
 
     sample_size = len(filtered_indices)
-    # Use independent 20-session observations over the same eligible history.
+    # Use non-overlapping 20-session observations over the same eligible history.
     starts = np.arange(max(0, len(closes) - 61) % 20, len(closes) - 60, 20)
     baseline = summarize_historical_returns(closes[starts + 20] / closes[starts] - 1)
     independent = []
@@ -332,7 +371,7 @@ def find_historical_edge(df: pd.DataFrame, curr_dd: float, curr_rsi: float, curr
     # Max drawdown over next 20 days (Max Adverse Excursion)
     mae_20d = []
     for i in filtered_indices:
-        window_min = np.min(closes[i:i+20])
+        window_min = np.min(closes[i:i+21])
         mae_20d.append((window_min / closes[i] - 1) * 100)
 
     win_5d = (np.array(ret_5d) > 0).mean() * 100

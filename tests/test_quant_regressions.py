@@ -261,6 +261,77 @@ class ForwardVolatilityTests(unittest.TestCase):
         self.assertIsNone(options_engine.implied_vol_solver(100, 100, 100, 0.1, strict=True))
 
 
+class OpportunitiesDeskTests(unittest.TestCase):
+    def row(self, days=100, ratio=.9, spread=-.25, percentile=65):
+        code, name = opportunities_engine._horizon(days)
+        return dict(ticker='XYZ', dte=days, horizon_code=code, horizon=name, expiration=str(days),
+                    total_oi=70, front_dte=7, front_iv=20, atm_iv=20+spread, term_spread=spread,
+                    ratio_clean=ratio, front_iv_vs_rv_percentile=5, contract_iv_vs_rv_percentile=percentile)
+
+    def test_all_horizon_boundaries(self):
+        for days, expected in [(59,None),(60,'3M'),(125,'3M'),(126,'6M'),(139,'6M'),
+                               (235,'6M'),(236,'LONG'),(240,'LONG'),(364,'LONG'),(365,'LEAP')]:
+            self.assertEqual(opportunities_engine._horizon(days)[0], expected)
+
+    def test_no_unqualified_cards_or_front_only_signals(self):
+        rows = [self.row(ratio=1.78, spread=-.7), self.row(365, 1.02, 3, None)]
+        summary = opportunities_engine._summarize(rows, {'XYZ': {'score': 19}})
+        self.assertEqual(summary['inverted_count'], 1)
+        self.assertEqual(summary['low_vol_count'], 0)
+        self.assertEqual(summary['double_edge_count'], 0)
+        for card in ('prime_calendar','prime_leap','prime_confluence'):
+            self.assertIsNone(summary['actionable_cards'][card])
+
+    def test_exact_thresholds_and_macro_curve(self):
+        rows = [self.row(90, .9999, -4, 50), self.row(365,.98,4,50.1)]
+        summary = opportunities_engine._summarize(rows, {})
+        cards = summary['actionable_cards']
+        self.assertEqual(summary['double_edge_count'], 1)
+        self.assertEqual(cards['prime_calendar']['dte'], 90)
+        self.assertEqual(cards['prime_leap']['dte'], 365)
+        self.assertEqual(cards['macro_term_state']['inverted_count'], 0)
+        self.assertEqual(cards['macro_term_state']['avg_front_skew'], 0)
+        self.assertEqual(summary['inverted_count'], 1)
+        self.assertEqual(opportunities_engine._category(1,50,0)['opportunity_type'], 'low_vol')
+
+    def test_unused_front_is_not_ranked_against_itself(self):
+        stats = dict(iv_vs_rv_percentile=60, iv_vs_rv_range_position=55)
+        frame = pd.DataFrame([dict(Expiration=str(i), DTE=i, ATM_IV=19.99, Total_OI=100)
+                              for i in (126, 62, 365, 126, 236)])
+        with (patch.object(opportunities_engine,'load_ticker_data',return_value=pd.DataFrame({'Close':[100]})),
+              patch.object(opportunities_engine,'volatility_history',side_effect=lambda h,s:h),
+              patch.object(opportunities_engine,'compute_realized_volatilities',return_value={'HV_30_clean':20, 'HV_252':None}),
+              patch.object(opportunities_engine,'compare_iv_to_realized_volatility',return_value=stats),
+              patch.object(opportunities_engine,'fetch_term_structure',return_value=(frame,100,None))):
+            _, rows = opportunities_engine._scan_single_ticker('XYZ')
+        self.assertEqual([r['dte'] for r in rows], [126,236,365])
+        for row in rows:
+            self.assertIsNone(row['hv_1y'])
+            self.assertIsNone(row['vrp_1y'])
+            self.assertLess(row['ratio_clean'], 1)
+            self.assertEqual(row['front_dte'], 62)
+            self.assertEqual(row['term_spread'], 0)
+        json.dumps(rows, allow_nan=False)
+
+    def test_saved_scan_preserves_dates_and_contract_percentiles(self):
+        row = self.row(250, 1.78, -.7, 78)
+        row.update(horizon_code='LEAP',opportunity_type='double_edge')
+        old = dict(scan_timestamp=1234567890, opportunities=[row])
+        new = opportunities_engine.reviewed_scan(old)
+        self.assertEqual(new['scan_timestamp'], old['scan_timestamp'])
+        self.assertEqual(new['opportunities'][0]['horizon_code'], 'LONG')
+        self.assertEqual(old['opportunities'][0]['horizon_code'], 'LEAP')
+        self.assertEqual(new['double_edge_count'],0)
+        self.assertIsNone(new['actionable_cards']['prime_calendar'])
+        self.assertEqual(opportunities_engine.reviewed_scan(new),new)
+
+    def test_partial_failure_is_not_an_empty_scan(self):
+        for count in (0,1,2):
+            result = dict(rules_version=2, opportunities=[], universe_count=2, scanned_count=count)
+            self.assertEqual(opportunities_engine.complete_empty_scan(result),count==2)
+        self.assertFalse(opportunities_engine.complete_empty_scan({}))
+
+
 class VolatilityComparisonTests(unittest.TestCase):
     def test_manual_options_refresh_bypasses_cache_and_keeps_retrieval_timestamp(self):
         expiry = (pd.Timestamp.now(tz="America/New_York").normalize() + pd.Timedelta(days=21)).date().isoformat()
@@ -400,6 +471,7 @@ class VolatilityComparisonTests(unittest.TestCase):
             {"Expiration": "2027-04-08", "DTE": 100, "ATM_IV": 12, "Total_OI": 100},
         ])
         with (
+            patch.object(opportunities_engine, "volatility_history", side_effect=lambda frame, symbol: frame),
             patch.object(opportunities_engine, "load_ticker_data", return_value=pd.DataFrame({"Close": [100]})),
             patch.object(opportunities_engine, "compute_realized_volatilities", return_value={"HV_30_clean": 20, "HV_252": 20}),
             patch.object(opportunities_engine, "fetch_term_structure", return_value=(term, 100, None)),
