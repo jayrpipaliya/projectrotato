@@ -1582,8 +1582,8 @@ function biasStudyPanel(item) {
     +(study.previous_as_of?safe(study.previous_as_of)+' → '+safe(study.as_of)+' · '+biasPoints(study.score_change)+' pts':'Prior session unavailable.')
     +'</p>'+(changes?'<ul>'+changes+'</ul>':'<p>No layer scored differently.</p>')
     +'<details><summary>20-session outcomes by score band</summary><p>Five-year study using data through each sampled close. Baseline on the same sampled dates '
-    +pct(study.baseline.positive_rate)+' positive.</p><table class="gamma-table"><thead><tr><th>Band</th><th>Samples</th><th>Positive</th><th>Median</th></tr></thead><tbody>'
-    +bands+'</tbody></table></details></div>';
+    +pct(study.baseline.positive_rate)+' positive.</p><div class="gamma-table-wrap" tabindex="0" role="region" aria-label="20-session outcomes by score band"><table class="gamma-table"><thead><tr><th>Band</th><th>Samples</th><th>Positive</th><th>Median</th></tr></thead><tbody>'
+    +bands+'</tbody></table></div></details></div>';
 }
 function biasPage() {
   const source=data.bias;
@@ -1847,8 +1847,8 @@ function ratioStudy(pair) {
   const outcomes=study.events.map(row=>'<tr><th scope="row">'+safe(row.label)+'</th><td>'+contracts(row.sample_size)+'</td><td>'
     +pct(row.positive_rate)+'</td><td class="'+tone(row.median_return)+'">'+signed(row.median_return)+'</td></tr>').join('');
   return card(pair,'Leg Returns and Historical Setups','<div class="vol-metrics">'+legs+'</div>'
-    +'<table class="gamma-table ratio-study-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
-    +'<tbody>'+outcomes+'</tbody></table><p class="vol-chart-hint">Through '+safe(remote.freshness.as_of)+' · '+study.horizon+' sessions after each non-overlapping event.</p>','','wide in');
+    +'<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Leg returns and historical setups"><table class="gamma-table ratio-study-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
+    +'<tbody>'+outcomes+'</tbody></table></div><p class="vol-chart-hint">Through '+safe(remote.freshness.as_of)+' · '+study.horizon+' sessions after each non-overlapping event.</p>','','wide in');
 }
 function ratioPage() {
   const pair=ratioSelection.pair, remote=remoteRatios.get(pair), rows=remote?.rows||ratioRows(pair);
