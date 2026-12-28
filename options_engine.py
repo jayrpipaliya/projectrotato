@@ -27,7 +27,7 @@ def _cache_key(arg):
         return tuple(_cache_key(x) for x in arg)
     return arg
 
-def st_cache(func=None, ttl=600, *, should_cache=None):
+def st_cache(func=None, ttl=600, *, should_cache=None, valid_until=None):
     def decorator(f):
         cache = {}
         in_flight = {}
@@ -38,7 +38,8 @@ def st_cache(func=None, ttl=600, *, should_cache=None):
             key = (_cache_key(args), _cache_key(tuple(sorted(kw.items()))))
             with lock:
                 cached = cache.get(key)
-                if not force_refresh and cached and time.monotonic() < cached[1]:
+                if (not force_refresh and cached and time.monotonic() < cached[1]
+                        and (valid_until is None or _valuation_time().timestamp() < cached[2])):
                     return cached[0]
                 future = in_flight.get(key)
                 starts_work = future is None
@@ -50,6 +51,7 @@ def st_cache(func=None, ttl=600, *, should_cache=None):
             try:
                 value = f(*args, **kw)
                 store_result = should_cache is None or should_cache(value)
+                deadline = valid_until(value) if valid_until and store_result else None
             except BaseException as exc:
                 with lock:
                     if in_flight.get(key) is future:
@@ -61,7 +63,7 @@ def st_cache(func=None, ttl=600, *, should_cache=None):
                 if in_flight.get(key) is future:
                     in_flight.pop(key)
                     if store_result:
-                        cache[key] = (value, time.monotonic() + ttl)
+                        cache[key] = (value, time.monotonic() + ttl, deadline)
             future.set_result(value)
             return value
 
@@ -94,47 +96,65 @@ def _positive_finite(value):
 
 
 def _usable_quote(row):
-    return _positive_finite(row.get("bid")), _positive_finite(row.get("ask"))
+    bid = _positive_finite(row.get("bid"))
+    ask = _positive_finite(row.get("ask"))
+    if bid is None or ask is None or bid > ask:
+        return None, None
+    return bid, ask
 
 
 # ----------------- IMPLIED VOLATILITY NUMERICAL SOLVER -----------------
 def implied_vol_solver(price, S, K, T, r=0.045, q=0.0075, is_call=True, strict=False):
-    """Numerically inverts Black-Scholes to extract true IV from settlement price when feeds zero out overnight."""
-    if not all(np.isfinite(v) and v > 0 for v in (price, S, K, T)):
-        return None if strict else 0.20
-    # Discounted theoretical European lower bound
-    disc_intrinsic = max(0.0, S * np.exp(-q * T) - K * np.exp(-r * T)) if is_call else max(0.0, K * np.exp(-r * T) - S * np.exp(-q * T))
-    if price <= disc_intrinsic:
-        return None if strict else 0.06
-    if strict:
-        # The option price is monotone in IV. Only invert a quote inside the supported bracket.
-        lo, hi = 0.04, 3.0
-        if not black_scholes_price(S, K, T, lo, r, q, is_call) <= price <= black_scholes_price(S, K, T, hi, r, q, is_call):
+    """Return annualized decimal IV or None. Both legacy strict modes now fail closed."""
+    try:
+        price, S, K, T, r, q = map(float, (price, S, K, T, r, q))
+        if not all(math.isfinite(v) for v in (price, S, K, T, r, q)) or min(price, S, K, T) <= 0:
             return None
-        for _ in range(40):
-            mid = (lo + hi) / 2
-            if black_scholes_price(S, K, T, mid, r, q, is_call) < price:
-                lo = mid
-            else:
-                hi = mid
-        return (lo + hi) / 2
-    sigma = 0.22
-    for _ in range(20):
-        d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
-        d2 = d1 - sigma * np.sqrt(T)
-        if is_call:
-            theo = S * np.exp(-q * T) * norm_cdf(d1) - K * np.exp(-r * T) * norm_cdf(d2)
+        spot_pv = S * math.exp(-q * T)
+        strike_pv = K * math.exp(-r * T)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in (spot_pv, strike_pv)):
+        return None
+
+    # Invert the OTM time value via put-call parity. erfc preserves small tail probabilities
+    # even in installations without SciPy. Reject marks indistinguishable from a price bound.
+    a, b = sorted((spot_pv, strike_pv))
+    intrinsic = max(0.0, (spot_pv - strike_pv) if is_call else (strike_pv - spot_pv))
+    premium = price - intrinsic
+    noise = 32 * math.ulp(b)
+    if premium <= noise or a - premium <= noise:
+        return None
+
+    log_ratio = math.log(a) - math.log(b)
+    root_t = math.sqrt(T)
+
+    def time_value(vol):
+        width = vol * root_t
+        d1 = log_ratio / width + width / 2
+        d2 = d1 - width
+        return (a * math.erfc(-d1 / math.sqrt(2)) - b * math.erfc(-d2 / math.sqrt(2))) / 2
+
+    # Never clip an out-of-range solution into the supported 4% to 300% interval.
+    lo, hi = 0.04, 3.0
+    if premium < time_value(lo) - noise or premium > time_value(hi) + noise:
+        return None
+    for _ in range(45):
+        mid = (lo + hi) / 2
+        if time_value(mid) < premium:
+            lo = mid
         else:
-            theo = K * np.exp(-r * T) * norm_cdf(-d2) - S * np.exp(-q * T) * norm_cdf(-d1)
-        diff = theo - price
-        if abs(diff) < 0.005 or abs(diff) / max(price, 0.1) < 0.005:
-            return float(np.clip(sigma, 0.04, 3.0))
-        vega = max(S * np.exp(-q * T) * np.sqrt(T) * norm_pdf(d1), 1e-4)
-        step = np.clip(diff / vega, -0.4, 0.4)
-        sigma -= step
-        if sigma <= 0.02 or sigma > 3.0:
-            break
-    return float(np.clip(sigma, 0.04, 3.0))
+            hi = mid
+    sigma = (lo + hi) / 2
+    # With nearly zero vega a tiny price residual alone cannot establish an IV.
+    # Require a change of 0.0001 volatility points to be numerically distinguishable.
+    precision = 1e-6
+    if time_value(sigma + precision) - time_value(sigma - precision) <= 2 * noise:
+        return None
+    if abs(time_value(sigma) - premium) > max(noise, premium * 1e-10):
+        return None
+    return sigma
+
 
 # ----------------- DIVIDEND YIELD LOOKUP -----------------
 DIVIDEND_YIELDS = {
@@ -186,7 +206,7 @@ def black_scholes_gamma(S, K, T, sigma, r=0.045, q=0.0075):
     Computes analytical Black-Scholes gamma with dividend yield q:
     Γ = (norm_pdf(d1) * e^(-q*T)) / (S * σ * sqrt(T))
     """
-    if S <= 0 or K <= 0 or T <= 0.0001 or sigma <= 0.01:
+    if S <= 0 or K <= 0 or T <= 0 or sigma <= 0:
         return 0.0
     d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
     gamma = (norm_pdf(d1) * np.exp(-q * T)) / (S * sigma * np.sqrt(T))
@@ -194,7 +214,7 @@ def black_scholes_gamma(S, K, T, sigma, r=0.045, q=0.0075):
 
 def black_scholes_theta(S, K, T, sigma, r=0.045, q=0.0075, is_call=True):
     """Computes analytical Black-Scholes daily theta (dollar decay per calendar day)."""
-    if S <= 0 or K <= 0 or T <= 0.0001 or sigma <= 0.001:
+    if S <= 0 or K <= 0 or T <= 0 or sigma <= 0:
         return 0.0
     d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
     d2 = d1 - sigma * np.sqrt(T)
@@ -208,14 +228,24 @@ def black_scholes_theta(S, K, T, sigma, r=0.045, q=0.0075, is_call=True):
 
 def black_scholes_price(S, K, T, sigma, r=0.045, q=0.0075, is_call=True):
     """Computes theoretical Black-Scholes option price with dividend yield q."""
-    if S <= 0 or K <= 0 or T <= 0.0001 or sigma <= 0.001:
-        return max(0.0, S - K) if is_call else max(0.0, K - S)
-    d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
-    d2 = d1 - sigma * np.sqrt(T)
+    if S <= 0 or K <= 0 or T <= 0:
+        return max(0.0, S - K if is_call else K - S)
+    discounted_spot = S * math.exp(-q * T)
+    discounted_strike = K * math.exp(-r * T)
+    intrinsic = discounted_spot - discounted_strike
+    floor = max(0.0, intrinsic if is_call else -intrinsic)
+    width = sigma * math.sqrt(T)
+    if width <= 0:
+        return floor
+    log_forward = math.log(S) - math.log(K) + (r - q) * T
+    d1 = log_forward / width + width / 2
+    d2 = d1 - width
     if is_call:
-        return float(S * np.exp(-q * T) * norm_cdf(d1) - K * np.exp(-r * T) * norm_cdf(d2))
+        price = discounted_spot * norm_cdf(d1) - discounted_strike * norm_cdf(d2)
     else:
-        return float(K * np.exp(-r * T) * norm_cdf(-d2) - S * np.exp(-q * T) * norm_cdf(-d1))
+        price = discounted_strike * norm_cdf(-d2) - discounted_spot * norm_cdf(-d1)
+    return max(floor, float(price))
+
 
 def compute_forward_iv(front_dte, back_dte, front_iv, back_iv):
     """Return forward IV in percentage points and a status for the variance calculation."""
@@ -229,18 +259,29 @@ def compute_forward_iv(front_dte, back_dte, front_iv, back_iv):
     return float(np.sqrt(variance)), "ok"
 
 
-def constant_maturity_iv(chains):
-    """Interpolate annualized ATM IV in total variance, without extrapolation."""
+def constant_maturity_iv(chains, *, include_intervals=False):
+    """Check each adjacent expiry before interpolating total variance."""
     observed = {}
     for row in chains:
-        dte, iv = row.get("DTE"), row.get("ATM_IV")
-        if dte is None or dte <= 0 or _positive_finite(iv) is None:
+        days = _positive_finite(row.get("Remaining_Days", row.get("DTE")))
+        iv = _positive_finite(row.get("ATM_IV"))
+        if days is None or iv is None:
             continue
-        if dte not in observed or row.get("Total_OI", 0) > observed[dte].get("Total_OI", 0):
-            observed[dte] = row
+        oi = _positive_finite(row.get("Total_OI")) or 0
+        if days not in observed or oi > observed[days]["oi"]:
+            observed[days] = {"ATM_IV": iv, "Expiration": row["Expiration"], "oi": oi}
     maturities = sorted(observed)
+    variance = {day: observed[day]["ATM_IV"] ** 2 * day for day in maturities}
+    intervals = []
+    flagged = set()
+    for start, end in zip(maturities, maturities[1:]):
+        if variance[end] < variance[start] and not math.isclose(variance[start], variance[end], rel_tol=1e-12):
+            flagged.update((start, end))
+            intervals.append({"lower_days": start, "upper_days": end,
+                              "lower_expiry": str(observed[start]["Expiration"]),
+                              "upper_expiry": str(observed[end]["Expiration"])})
     marks = {}
-    for tenor in (30, 60, 90):
+    for tenor in (30, 60, 90, 120, 180, 360):
         if tenor in observed:
             lower = upper = tenor
             iv = observed[tenor]["ATM_IV"]
@@ -249,15 +290,14 @@ def constant_maturity_iv(chains):
             upper = next((day for day in maturities if day > tenor), None)
             if lower is None or upper is None:
                 continue
-            low_var = observed[lower]["ATM_IV"] ** 2 * lower
-            high_var = observed[upper]["ATM_IV"] ** 2 * upper
-            if high_var < low_var:
+            low_var, high_var = variance[lower], variance[upper]
+            if high_var < low_var and not math.isclose(low_var, high_var, rel_tol=1e-12):
                 continue
             interpolated = low_var + (high_var - low_var) * (tenor - lower) / (upper - lower)
             iv = math.sqrt(interpolated / tenor)
-        marks[str(tenor)] = {"iv": round(float(iv), 2), "lower_expiry": str(observed[lower]["Expiration"]),
+        marks[str(tenor)] = {"iv": round(float(iv), 2), "variance_warning": lower in flagged or upper in flagged, "lower_expiry": str(observed[lower]["Expiration"]),
                              "upper_expiry": str(observed[upper]["Expiration"])}
-    return marks
+    return (marks, intervals) if include_intervals else marks
 
 
 def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None, *, df_history=None):
@@ -271,7 +311,7 @@ def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None, *, df_
         except Exception:
             pass
 
-    if df is None or len(df) < 41:
+    if df_history is None and (df is None or len(df) < 41):
         try:
             hist = yf.Ticker(t_up).history(period="2y")
             if not hist.empty and (df is None or len(hist) > len(df)):
@@ -811,58 +851,52 @@ def compute_gamma_exposure_profile(ticker_symbol="SPY", max_expirations=5, force
     return profile
 
 # ----------------- REALIZED VOLATILITY CALCULATION (WITH DE-JUMPING) -----------------
+def volatility_history(df_history=None, ticker_symbol=None):
+    """Select one ordered price history for all volatility comparisons."""
+    df = df_history if df_history is not None else pd.DataFrame()
+    if ticker_symbol and len(df) < 273:
+        try:
+            history = yf.Ticker(ticker_symbol).history(period="2y")
+            if len(history) > len(df) and 'Close' in history:
+                df = history.reset_index()
+        except Exception:
+            pass
+    if 'Date' in df:
+        df = df.dropna(subset=['Date']).sort_values('Date').drop_duplicates('Date', keep='last')
+    elif isinstance(df.index, pd.DatetimeIndex):
+        df = df.sort_index().loc[lambda frame: ~frame.index.duplicated(keep='last')]
+
+    return df
+
+
 def compute_realized_volatilities(df_history=None, ticker_symbol=None):
-    """
-    Computes annualized realized volatility across 10, 20, 30, and 60-day windows.
-    Includes De-Jumped (Clean) HV that winsorizes >3σ outliers to prevent post-earnings distortion.
-    If df_history is missing or too short, dynamically falls back to yfinance 3-month history.
-    """
-    if df_history is None or len(df_history) < 20:
-        if ticker_symbol:
-            try:
-                hist = yf.Ticker(ticker_symbol).history(period="3mo")
-                if not hist.empty and len(hist) >= 20:
-                    df_history = hist.reset_index()
-            except Exception:
-                pass
+    """Use complete trailing windows of daily returns and high-low ranges."""
+    df = volatility_history(df_history, ticker_symbol)
+    def prices(field):
+        values = pd.to_numeric(df.get(field, pd.Series(dtype=float)), errors='coerce')
+        return values.where(np.isfinite(values) & (values > 0))
 
-    if df_history is None or len(df_history) < 20:
-        return {'HV_10': 20.0, 'HV_20': 20.0, 'HV_30': 20.0, 'HV_30_clean': 20.0, 'HV_60': 20.0, 'HV_252': 20.0, 'HV_1Y': 20.0, 'Parkinson_30': 20.0}
+    returns = prices('Close').pct_change(fill_method=None)
+    def annualized(window, size):
+        if len(window) != size or not np.isfinite(window).all():
+            return None
+        return round(float(window.std() * np.sqrt(252) * 100), 2)
 
-    df = df_history.sort_values('Date').copy() if 'Date' in df_history.columns else df_history.copy()
-    ret = df['Close'].pct_change().dropna()
-    
-    hv_10 = float(ret.tail(10).std() * np.sqrt(252) * 100) if len(ret) >= 10 else 20.0
-    hv_20 = float(ret.tail(20).std() * np.sqrt(252) * 100) if len(ret) >= 20 else hv_10
-    hv_30 = float(ret.tail(30).std() * np.sqrt(252) * 100) if len(ret) >= 20 else hv_20
-    hv_60 = float(ret.tail(60).std() * np.sqrt(252) * 100) if len(ret) >= 40 else hv_30
-    hv_252 = float(ret.tail(252).std() * np.sqrt(252) * 100) if len(ret) >= 150 else hv_60
-    
-    # De-Jumped HV: Robust Winsorization using Median Absolute Deviation (MAD)
-    # Prevents massive single-day earnings shocks from distorting true noise volatility
-    tail_30 = ret.tail(30).copy()
-    median_val = float(tail_30.median())
-    mad = float(np.median(np.abs(tail_30 - median_val)))
-    robust_std = 1.4826 * mad if mad > 0 else float(tail_30.std())
-    clean_tail_30 = tail_30.clip(lower=median_val - 3.0 * robust_std, upper=median_val + 3.0 * robust_std)
-    hv_30_clean = float(clean_tail_30.std() * np.sqrt(252) * 100) if len(clean_tail_30) >= 10 else hv_30
-    
-    if 'High' in df.columns and 'Low' in df.columns:
-        hl_ratio = np.log(df['High'] / df['Low'])
-        parkinson_30 = float(np.sqrt((1.0 / (4.0 * np.log(2.0))) * (hl_ratio.tail(30)**2).mean()) * np.sqrt(252) * 100)
-    else:
-        parkinson_30 = hv_30
+    marks = {f'HV_{n}': annualized(returns.tail(n), n) for n in (10, 20, 30, 60, 252)}
+    marks['HV_1Y'] = marks['HV_252']
+    marks['HV_30_clean'] = None
+    if marks['HV_30'] is not None:
+        tail = returns.tail(30)
+        median = tail.median()
+        mad = (tail - median).abs().median()
+        limit = 3 * (1.4826 * mad if mad > 0 else tail.std())
+        marks['HV_30_clean'] = annualized(tail.clip(median - limit, median + limit), 30)
 
-    return {
-        'HV_10': round(hv_10, 2),
-        'HV_20': round(hv_20, 2),
-        'HV_30': round(hv_30, 2),
-        'HV_30_clean': round(hv_30_clean, 2),
-        'HV_60': round(hv_60, 2),
-        'HV_252': round(hv_252, 2),
-        'HV_1Y': round(hv_252, 2),
-        'Parkinson_30': round(parkinson_30, 2)
-    }
+    marks['Parkinson_30'] = None
+    high, low = prices('High').tail(30), prices('Low').tail(30)
+    if len(high) == len(low) == 30 and (high >= low).all() and high.notna().all() and low.notna().all():
+        marks['Parkinson_30'] = round(float(np.sqrt(252 * (np.log(high / low)**2).mean() / (4 * np.log(2))) * 100), 2)
+    return marks
 
 # ----------------- EARNINGS DATE DETECTOR -----------------
 @st_cache
@@ -910,7 +944,116 @@ def get_next_earnings_date(ticker_symbol):
     return None
 
 # ----------------- TERM STRUCTURE SCANNER (WITH EVENT PARTITIONING) -----------------
-@st_cache(ttl=120, should_cache=lambda result: not result[0].empty)
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _equity_calendar():
+    import exchange_calendars as xc
+    year = datetime.now(timezone.utc).year
+    return xc.get_calendar("XNYS", start=f"{year-2}-01-01", end=f"{year+3}-12-31")
+
+
+def _valuation_time():
+    return pd.Timestamp.now(tz="America/New_York")
+
+
+def _clock_basis():
+    try:
+        _equity_calendar()
+        return "US equity session"
+    except Exception:
+        return "Estimated US equity close"
+
+
+def _expiry_days(expiration, as_of):
+    """Actual elapsed days to the US equity session close, including DST."""
+    session = pd.Timestamp(expiration).normalize()
+    try:
+        calendar = _equity_calendar()
+    except Exception as error:
+        print("Session calendar unavailable", type(error).__name__)
+        # A fallback must never revive a weekend or a possible early-close 0DTE.
+        if session.weekday() >= 5:
+            return 0.0
+        local = as_of.tz_convert("America/New_York")
+        if session.date() == local.date() and local.hour >= 13:
+            return 0.0
+        close = session.tz_localize("America/New_York") + pd.Timedelta(hours=16)
+        return max(0.0, (close - as_of).total_seconds() / 86400)
+    if session < pd.Timestamp(calendar.first_session.date()) or session > pd.Timestamp(calendar.last_session.date()):
+        return 0.0
+    if not calendar.is_session(session):
+        session = calendar.date_to_session(session, direction="previous")
+    close = calendar.session_close(session)
+    return max(0.0, (close - as_of).total_seconds() / 86400)
+
+
+def _expiry_move(spot, iv_pct, years):
+    """Linear spot-centered IV scale with a nonnegative displayed price floor."""
+    scale = float(iv_pct) / 100 * math.sqrt(years)
+    change = round(float(spot) * scale, 2)
+    center = round(float(spot), 2)
+    return change, round(scale * 100, 2), max(0., round(center - change, 2)), round(center + change, 2)
+
+
+def _smile_marks(df_sub, spot_price, t_years, q, is_call):
+    """Apply identical quote and IV filters before selecting an ATM strike."""
+    if df_sub.empty and 'strike' not in df_sub:
+        df_sub = pd.DataFrame(columns=['strike'])
+    c = df_sub[(df_sub['strike'] >= spot_price * .8) & (df_sub['strike'] <= spot_price * 1.2)].copy()
+    for field in ('bid', 'ask'):
+        c[field] = pd.to_numeric(c.get(field, np.nan), errors='coerce')
+        c[field] = c[field].where(np.isfinite(c[field]))
+    c = c[(c['bid'] > 0) & (c['ask'] >= c['bid'])].copy()
+
+    # A delayed chain can disagree with the provider IV. Use the same quote
+    # basis as the Forward Desk and keep the original estimate for inspection.
+    c = c.drop_duplicates(subset=['strike']).sort_values('strike')
+    mid = (c['bid'] + c['ask']) / 2
+    c = c[(c['ask'] - c['bid']) / mid <= .60].copy()
+    c['Provider_IV_Pct'] = pd.to_numeric(c.get('impliedVolatility', np.nan), errors='coerce') * 100
+    c['impliedVolatility'] = [
+        implied_vol_solver((bid + ask) / 2, spot_price, k, t_years, q=q, is_call=is_call, strict=True)
+        for k, bid, ask in c[['strike','bid','ask']].itertuples(index=False, name=None)
+    ]
+    c['impliedVolatility'] = pd.to_numeric(c['impliedVolatility'], errors='coerce')
+    c = c[c['impliedVolatility'].notna()].copy()
+    c['IV_Pct'] = c['impliedVolatility'] * 100
+    for name in ('openInterest', 'volume'):
+        c[name] = pd.to_numeric(c.get(name, pd.Series(index=c.index, dtype=float)), errors='coerce').fillna(0)
+
+    return c
+
+
+def _atm_contract(frame, strike):
+    matches = frame.loc[frame['strike'] == strike]
+    if matches.empty:
+        return pd.Series({'strike': strike})
+    return matches.iloc[0]
+
+
+def _atm_mark(calls, puts, spot):
+    strikes = set(calls['strike']).union(puts['strike'])
+    # A one-sided near-spot quote is usable. Never promote a distant wing to ATM.
+    nearby = [k for k in strikes if abs(k - spot) <= .02 * spot]
+    if not nearby:
+        return None
+    paired = set(calls['strike']).intersection(puts['strike'])
+    strike = float(min(nearby, key=lambda k: (abs(k - spot), k not in paired, k)))
+    sides = [_positive_finite(_atm_contract(frame, strike).get('IV_Pct')) for frame in (calls, puts)]
+    average = float(np.mean([v for v in sides if v is not None]))
+    call, put = [round(v, 2) if v is not None else None for v in sides]
+    return strike, call, put, round(average, 2)
+
+
+def _next_option_cutoff(close, as_of):
+    """Epoch seconds for the next final-hour or expiration transition."""
+    return close - 3600 if close - as_of > 3600 else close
+
+
+@st_cache(ttl=120, should_cache=lambda result: not result[0].empty,
+          valid_until=lambda result: result[0].attrs["cutoff"])
 def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
     """
     Multithreaded fetch of active expiration chains.
@@ -923,7 +1066,7 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
         if isinstance(hv_benchmark, (int, float)):
             hvs_dict = {'HV_10': hv_benchmark, 'HV_20': hv_benchmark, 'HV_30': hv_benchmark, 'HV_30_clean': hv_benchmark}
         else:
-            hvs_dict = {'HV_10': 25.0, 'HV_20': 22.0, 'HV_30': 20.0, 'HV_30_clean': 20.0}
+            hvs_dict = {}
         
     next_earnings = get_next_earnings_date(ticker_symbol)
     
@@ -937,9 +1080,10 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
         spot_price = _positive_finite(fast_info.last_price) or _positive_finite(fast_info.previous_close)
         if spot_price is None:
             return pd.DataFrame(), None, next_earnings
-        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        as_of = _valuation_time()
+        today = as_of.tz_localize(None).normalize()
         
-        target_exps = [e for e in expirations if 1 <= (pd.Timestamp(e) - today).days <= 730]
+        target_exps = [e for e in expirations if 0 <= (pd.Timestamp(e) - today).days <= 730 and _expiry_days(e, as_of) > 0]
         
         # Calendar to Trading-Day IV conversion factor: sqrt(252 / 365.25) = 0.8307
         CAL_TO_TRADING_FACTOR = np.sqrt(252.0 / 365.25)
@@ -949,78 +1093,78 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                 chain = t.option_chain(exp)
                 calls = chain.calls
                 puts = chain.puts
-                if calls.empty or puts.empty:
+                if calls.empty and puts.empty:
                     return None
                 
-                total_call_oi = int(pd.to_numeric(calls['openInterest'], errors='coerce').fillna(0).sum())
-                total_put_oi = int(pd.to_numeric(puts['openInterest'], errors='coerce').fillna(0).sum())
-                total_oi = total_call_oi + total_put_oi
+                def activity(frame, field):
+                    if field not in frame:
+                        return 0
+                    return int(pd.to_numeric(frame[field], errors='coerce').fillna(0).sum())
 
-                total_call_vol = int(pd.to_numeric(calls['volume'], errors='coerce').fillna(0).sum())
-                total_put_vol = int(pd.to_numeric(puts['volume'], errors='coerce').fillna(0).sum())
+                total_call_oi = activity(calls, 'openInterest')
+                total_put_oi = activity(puts, 'openInterest')
+                total_oi = total_call_oi + total_put_oi
+                total_call_vol = activity(calls, 'volume')
+                total_put_vol = activity(puts, 'volume')
                 total_vol = total_call_vol + total_put_vol
-                
+
                 exp_date = pd.Timestamp(exp)
                 dte = (exp_date - today).days
-                t_years = dte / 365.25
+                remaining_days = _expiry_days(exp, as_of)
+                t_years = remaining_days / 365.25
                 
-                atm_call = calls.iloc[(calls['strike'] - spot_price).abs().argsort()[:1]].iloc[0]
-                atm_put = puts.iloc[(puts['strike'] - spot_price).abs().argsort()[:1]].iloc[0]
-                
-                # After-hours resilience: if feeds zero out IV overnight, invert Black-Scholes from lastPrice
-                quote_ivs = []
-                for contract, is_call in ((atm_call, True), (atm_put, False)):
-                    iv = _positive_finite(contract.get("impliedVolatility"))
-                    last_trade = _positive_finite(contract.get("lastPrice"))
-                    if (iv is None or iv < 0.04) and last_trade is not None:
-                        iv = implied_vol_solver(last_trade, spot_price, contract.strike, t_years, is_call=is_call)
-                    iv_pct = iv * 100 if iv is not None else None
-                    usable = iv_pct is not None and 4.0 <= iv_pct <= 250.0 and abs(iv_pct - 25.0007) > 0.01
-                    quote_ivs.append(round(iv_pct, 2) if usable else None)
-                raw_call_iv, raw_put_iv = quote_ivs
-                valid_ivs = [v for v in quote_ivs if v is not None]
-                if not valid_ivs:
+                q_div = get_dividend_yield(ticker_symbol)
+                call_marks = _smile_marks(calls, spot_price, t_years, q_div, True)
+                put_marks = _smile_marks(puts, spot_price, t_years, q_div, False)
+                if call_marks.empty and put_marks.empty:
                     return None
-                raw_atm_iv = round(float(np.mean(valid_ivs)), 2)
-                
+                mark = _atm_mark(call_marks, put_marks, spot_price)
+                if mark is None:
+                    return None
+                atm_strike, raw_call_iv, raw_put_iv, raw_atm_iv = mark
+                atm_call = _atm_contract(call_marks, atm_strike)
+                atm_put = _atm_contract(put_marks, atm_strike)
+
                 atm_iv_trading = raw_atm_iv * CAL_TO_TRADING_FACTOR
                 
                 # Market Implied Expected Move (1-sigma range: Spot * IV * sqrt(T))
-                expected_move = round(spot_price * (raw_atm_iv / 100.0) * np.sqrt(t_years), 2)
-                expected_move_pct = round((expected_move / spot_price) * 100.0, 1)
-                lower_bound = round(spot_price - expected_move, 2)
-                upper_bound = round(spot_price + expected_move, 2)
+                expected_move, expected_move_pct, lower_bound, upper_bound = _expiry_move(
+                    spot_price, raw_atm_iv, t_years
+                )
                 
                 spans_earnings = False
                 if next_earnings is not None and next_earnings >= today:
                     spans_earnings = (exp_date >= next_earnings)
                     
                 if dte < 18:
-                    benchmark_hv = hvs_dict.get('HV_10', 25.0)
+                    benchmark_hv = hvs_dict.get('HV_10')
                     h_label = "10d HV"
                 elif dte < 28:
-                    benchmark_hv = hvs_dict.get('HV_20', 22.0)
+                    benchmark_hv = hvs_dict.get('HV_20')
                     h_label = "20d HV"
                 else:
-                    benchmark_hv = hvs_dict.get('HV_30_clean', hvs_dict.get('HV_30', 20.0))
+                    benchmark_hv = hvs_dict.get('HV_30_clean')
                     h_label = "30d Clean HV"
                     
                 # IV/HV Ratio and Variance Risk Premium (VRP) Calibration
                 # Evaluated on true annualized market IV vs annualized HV
-                ratio = round(raw_atm_iv / benchmark_hv, 2) if benchmark_hv > 0 else 1.0
+                ratio = round(raw_atm_iv / benchmark_hv, 2) if benchmark_hv else None
                 
                 is_index_asset = ticker_symbol.upper() in ['SPY', 'QQQ', 'IWM', 'DIA', 'GLD', 'TLT', 'USO', 'XLF', 'SMH', 'XLE', 'XLK']
                 vrp_factor = 1.12 if is_index_asset else 1.08
-                fair_vrp_iv = round(benchmark_hv * vrp_factor, 2)
-                vrp_ratio = round(raw_atm_iv / fair_vrp_iv, 2) if fair_vrp_iv > 0 else 1.0
+                fair_vrp_iv = round(benchmark_hv * vrp_factor, 2) if benchmark_hv else None
+                vrp_ratio = round(raw_atm_iv / fair_vrp_iv, 2) if fair_vrp_iv else None
 
                 if spans_earnings:
                     event_tag = "Spans Earnings (Contains Event Jump)"
-                    is_cheap = (ratio <= 1.25)
-                    status = f"Event Cycle ({ratio}x {h_label})"
+                    is_cheap = ratio is not None and ratio <= 1.25
+                    status = f"Event Cycle ({ratio}x {h_label})" if ratio is not None else "Event Cycle (HV unavailable)"
                 else:
                     event_tag = "Inter-Earnings (No IV Crush Risk)"
-                    if vrp_ratio < 0.92:
+                    if vrp_ratio is None:
+                        status = "HV unavailable"
+                        is_cheap = False
+                    elif vrp_ratio < 0.92:
                         status = f"High Discount ({vrp_ratio}x VRP)"
                         is_cheap = True
                     elif vrp_ratio <= 1.08:
@@ -1034,19 +1178,26 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                 put_b, put_a = _usable_quote(atm_put)
                 valid_call_quote = call_b is not None and call_a is not None and call_b <= call_a
                 valid_put_quote = put_b is not None and put_a is not None and put_b <= put_a
-                call_mid = round((call_b + call_a) / 2.0, 2) if valid_call_quote else None
-                call_spread_pct = round(((call_a - call_b) / max(call_mid, 0.05)) * 100.0, 1) if valid_call_quote else None
+                call_mid = (call_b + call_a) / 2.0 if valid_call_quote else None
+                call_spread_pct = round(((call_a - call_b) / ((call_b + call_a) / 2)) * 100.0, 1) if valid_call_quote else None
 
-                q_div = get_dividend_yield(ticker_symbol)
-                call_bid_iv = call_ask_iv = None
+                call_bid_iv = call_mid_iv = call_ask_iv = None
                 if valid_call_quote:
                     call_bid_iv = implied_vol_solver(call_b, spot_price, atm_call.strike, t_years, q=q_div, strict=True)
+                    call_mid_iv = implied_vol_solver(call_mid, spot_price, atm_call.strike, t_years, q=q_div, strict=True)
                     call_ask_iv = implied_vol_solver(call_a, spot_price, atm_call.strike, t_years, q=q_div, strict=True)
-                call_theta = round(black_scholes_theta(spot_price, atm_call.strike, t_years, raw_atm_iv / 100.0, q=q_div, is_call=True), 2)
+                # A local time derivative is unstable for ranking in the last hour.
+                call_theta = black_scholes_theta(
+                    spot_price, atm_call.strike, t_years, call_mid_iv, q=q_div, is_call=True
+                ) if call_mid_iv is not None and remaining_days > 1/24 else None
 
                 return {
                     'Expiration': exp,
                     'DTE': dte,
+                    'Remaining_Days': remaining_days,
+                    'Close_Epoch': round(as_of.timestamp() + remaining_days * 86400),
+                    'Clock_Basis': _clock_basis(),
+                    'IV_Source': 'quote_midpoint',
                     'ATM_Strike': atm_call.strike,
                     'ATM_IV': raw_atm_iv,
                     'ATM_IV_Trading': round(atm_iv_trading, 2),
@@ -1059,7 +1210,7 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                     'VRP_Ratio': vrp_ratio,
                     'Expected_Move': expected_move,
                     'Expected_Move_Pct': expected_move_pct,
-                    'Expected_Range': f"${lower_bound:.0f} - ${upper_bound:.0f}",
+                    'Expected_Range': f"${lower_bound:.2f} - ${upper_bound:.2f}",
                     'Spans_Earnings': spans_earnings,
                     'Event_Tag': event_tag,
                     'Status': status,
@@ -1070,6 +1221,7 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                     'Call_Spread_Pct': call_spread_pct,
                     'Call_Bid_IV': call_bid_iv * 100 if call_bid_iv is not None else None,
                     'Call_Ask_IV': call_ask_iv * 100 if call_ask_iv is not None else None,
+                    'Call_Mid_IV': call_mid_iv * 100 if call_mid_iv is not None else None,
                     'Call_Theta': call_theta,
                     'Put_Bid': put_b,
                     'Put_Ask': put_a,
@@ -1081,6 +1233,8 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
                             "open_interest": int(oi) if (oi := _positive_finite(contract.get("openInterest"))) is not None else None,
                             "last_trade_at": pd.Timestamp(trade).isoformat() if pd.notna(trade) else None,
                             "quote_at": None,
+                            "iv_source": "quote_midpoint" if usable else None,
+                            "provider_iv_pct": _positive_finite(contract.get("Provider_IV_Pct")),
                         }
                         for side, contract, bid, ask, usable in (
                             ("call", atm_call, call_b, call_a, valid_call_quote),
@@ -1102,14 +1256,42 @@ def fetch_term_structure(ticker_symbol, hvs_dict=None, hv_benchmark=None):
             results = list(executor.map(process_expiration, target_exps))
             
         rows = [r for r in results if r is not None]
+        if not rows:
+            return pd.DataFrame(), spot_price, next_earnings
         df_res = pd.DataFrame(rows).sort_values('DTE').reset_index(drop=True)
+        df_res.attrs["cutoff"] = _next_option_cutoff(df_res.iloc[0]["Close_Epoch"], as_of.timestamp())
         df_res.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
         return df_res, spot_price, next_earnings
     except Exception:
         return pd.DataFrame(), None, None
 
 # ----------------- ASYMMETRIC LOG-MONEYNESS SKEW & GREEKS MODELER -----------------
-@st_cache(ttl=120, should_cache=lambda result: result is not None)
+def _delta_marker(wing, target):
+    """Interpolate adjacent strikes only within ten delta points."""
+    if wing.empty:
+        return None
+    rows = wing.sort_values('strike')[['strike', 'Est_Delta', 'IV_Pct']]
+    previous = None
+    matches = []
+    for strike, delta, iv in rows.itertuples(index=False, name=None):
+        if not np.isfinite([strike, delta, iv]).all():
+            previous = None
+            continue
+        if abs(delta - target) < 1e-10:
+            matches.append({'strike': float(strike), 'IV_Pct': float(iv)})
+        if previous is not None:
+            k, d, vol = previous
+            # Signed delta decreases with strike on both wings.
+            if k < strike and d > target + 1e-10 and delta < target - 1e-10 and d - delta <= 0.100000001:
+                weight = (d - target) / (d - delta)
+                matches.append({'strike': float(k + weight * (strike - k)),
+                                'IV_Pct': float(vol + weight * (iv - vol))})
+        previous = strike, delta, iv
+    return matches[0] if len(matches) == 1 else None
+
+
+@st_cache(ttl=120, should_cache=lambda result: result is not None,
+          valid_until=lambda result: result["cutoff"])
 def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bullish", side="Buy"):
     """
     Fetches option chain, cleans data, fits an Asymmetric Cubic Skew over Log-Moneyness ln(K/S),
@@ -1123,54 +1305,34 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
         calls = chain.calls.copy()
         puts = chain.puts.copy()
         
-        min_strike = spot_price * 0.82
-        max_strike = spot_price * 1.18
+
         
-        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
-        dte = max((pd.Timestamp(expiration) - today).days, 1)
-        t_years = dte / 365.25
+        as_of = _valuation_time()
+        today = as_of.tz_localize(None).normalize()
+        dte = (pd.Timestamp(expiration) - today).days
+        remaining_days = _expiry_days(expiration, as_of)
+        if remaining_days <= 0:
+            return None
+        t_years = remaining_days / 365.25
         r = 0.045  # ~4.5% risk-free rate proxy
         q = get_dividend_yield(ticker_symbol)  # continuous dividend yield
 
         # Outlier Filters & Per-Strike Greeks Extractor
         def clean_chain(df_sub, is_call=True):
-            c = df_sub[(df_sub['strike'] >= min_strike) & (df_sub['strike'] <= max_strike)].copy()
-            c = c[np.isfinite(c['bid']) & np.isfinite(c['ask'])]
-            if 'lastPrice' in c.columns:
-                c['lastPrice'] = c['lastPrice'].where(np.isfinite(c['lastPrice']))
-            # After-hours resilience: If bids/asks are zeroed out by Yahoo overnight, synthesize from lastPrice row-by-row
-            zero_bid_mask = (c['bid'] <= 0.0) | (c['ask'] <= 0.0)
-            if 'lastPrice' in c.columns:
-                valid_lp = zero_bid_mask & (c['lastPrice'] > 0)
-                c.loc[valid_lp, 'bid'] = (c.loc[valid_lp, 'lastPrice'] * 0.98).round(2)
-                c.loc[valid_lp, 'ask'] = (c.loc[valid_lp, 'lastPrice'] * 1.02).round(2)
+            # A failed inversion must remain missing in float columns, including all-invalid batches.
+            def invert(price, strike):
+                iv = implied_vol_solver(price, spot_price, strike, t_years, r, q, is_call=is_call)
+                return iv if iv is not None else np.nan
 
-            c = c[(c['bid'] > 0.0) & (c['ask'] > 0.0) & (c['ask'] >= c['bid'])]
-
-            # If impliedVolatility is zeroed out by Yahoo overnight, invert Black-Scholes from lastPrice
-            low_iv_mask = (c['impliedVolatility'] < 0.04) | (c['impliedVolatility'] > 1.8)
-            if low_iv_mask.any() and 'lastPrice' in c.columns:
-                c['impliedVolatility'] = c.apply(
-                    lambda row: implied_vol_solver(row['lastPrice'], spot_price, row['strike'], t_years, r, q, is_call=is_call)
-                    if (row['impliedVolatility'] < 0.04 or row['impliedVolatility'] > 1.8) and row.get('lastPrice', 0) > 0 else row['impliedVolatility'],
-                    axis=1
-                )
-
-            c['IV_Pct'] = c['impliedVolatility'] * 100.0
-            c = c[(c['IV_Pct'] >= 6.0) & (c['IV_Pct'] <= 160.0)]
-            c = c[abs(c['IV_Pct'] - 25.0007) > 0.005]
-            c = c.drop_duplicates(subset=['strike']).sort_values('strike')
-            c['openInterest'] = pd.to_numeric(c['openInterest'], errors='coerce').fillna(0)
-            c['volume'] = pd.to_numeric(c['volume'], errors='coerce').fillna(0)
-            
-            # Eliminate extreme bid-ask spread garbage (spread > 60% of mid)
-            mid = (c['bid'] + c['ask']) / 2.0
-            c = c[(c['ask'] - c['bid']) / mid.clip(lower=0.1) <= 0.60]
-            if spot_price > 50:
-                c = c[c['strike'].apply(lambda s: (round(s * 100) % 25 == 0) or (s % 1 == 0))]
+            c = _smile_marks(df_sub, spot_price, t_years, q, is_call)
+            if c.empty:
+                # Keep the schema intact when every inversion on one side fails.
+                for field in ('Est_Delta', 'Vega', 'Ask_IV_Pct', 'Bid_IV_Pct', 'Mid_Price', 'Spread_Pct'):
+                    c[field] = np.nan
+                return c
 
             # Full Black-Scholes Greeks with dividend yield
-            sig = c['impliedVolatility'].clip(0.05, 1.5)
+            sig = c['impliedVolatility']
             d1 = (np.log(spot_price / c['strike']) + (r - q + 0.5 * sig**2) * t_years) / (sig * np.sqrt(t_years))
             if is_call:
                 c['Est_Delta'] = np.exp(-q * t_years) * norm_cdf(d1)
@@ -1178,18 +1340,10 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
                 c['Est_Delta'] = -np.exp(-q * t_years) * norm_cdf(-d1)
             c['Vega'] = (spot_price * np.exp(-q * t_years) * np.sqrt(t_years) * norm_pdf(d1)) / 100.0
 
-            # Exact Black-Scholes IV Inversion for Ask and Bid
-            ask_ivs = []
-            bid_ivs = []
-            for a_p, b_p, k in zip(c['ask'], c['bid'], c['strike']):
-                a_iv = implied_vol_solver(a_p, spot_price, k, t_years, r=r, q=q, is_call=is_call) * 100.0 if a_p > 0 else 20.0
-                b_iv = implied_vol_solver(b_p, spot_price, k, t_years, r=r, q=q, is_call=is_call) * 100.0 if b_p > 0 else 10.0
-                ask_ivs.append(round(a_iv, 2))
-                bid_ivs.append(round(b_iv, 2))
-            c['Ask_IV_Pct'] = ask_ivs
-            c['Bid_IV_Pct'] = bid_ivs
+            for source, column in (('ask', 'Ask_IV_Pct'), ('bid', 'Bid_IV_Pct')):
+                c[column] = [round(invert(px, k) * 100, 2) for px, k in zip(c[source], c['strike'])]
             c['Mid_Price'] = (c['bid'] + c['ask']) / 2.0
-            c['Spread_Pct'] = (((c['ask'] - c['bid']) / c['Mid_Price'].clip(lower=0.1)) * 100.0).round(1)
+            c['Spread_Pct'] = (((c['ask'] - c['bid']) / c['Mid_Price']) * 100.0)
             return c
             
         calls = clean_chain(calls, is_call=True)
@@ -1198,55 +1352,57 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
         if calls.empty and puts.empty:
             return None
 
-        # Determine ATM Strike and Baseline ATM Implied Volatility
-        pool_for_atm = calls if not calls.empty else puts
-        atm_strike = float(min(pool_for_atm['strike'], key=lambda k: abs(k - spot_price)))
-        atm_call_iv = float(calls[calls['strike'] == atm_strike]['IV_Pct'].values[0]) if (calls['strike'] == atm_strike).any() else 25.0
-        atm_put_iv = float(puts[puts['strike'] == atm_strike]['IV_Pct'].values[0]) if (puts['strike'] == atm_strike).any() else atm_call_iv
-        atm_iv = round(float((atm_call_iv + atm_put_iv) / 2.0), 1)
+        mark = _atm_mark(calls, puts, spot_price)
+        if mark is None:
+            return None
+        atm_strike, atm_call_iv, atm_put_iv, atm_iv = mark
 
-        # Institutional OTM Stitching: OTM Puts (K <= Spot) and OTM Calls (K >= Spot)
-        otm_puts = puts[puts['strike'] <= spot_price].copy() if not puts.empty else pd.DataFrame()
+        otm_puts = puts[puts['strike'] <= spot_price].copy()
         if not otm_puts.empty:
             otm_puts = otm_puts[(otm_puts['IV_Pct'] >= atm_iv * 0.55) & (otm_puts['IV_Pct'] <= atm_iv * 2.8)]
 
-        otm_calls = calls[calls['strike'] >= spot_price].copy() if not calls.empty else pd.DataFrame()
+        otm_calls = calls[calls['strike'] >= spot_price].copy()
         if not otm_calls.empty:
             otm_calls = otm_calls[(otm_calls['IV_Pct'] >= atm_iv * 0.50) & (otm_calls['IV_Pct'] <= atm_iv * 2.8)]
 
-        # Extract 25-Delta and 10-Delta structural markers
-        put_25d = otm_puts.iloc[(otm_puts['Est_Delta'] - (-0.25)).abs().argsort()[:1]].iloc[0] if not otm_puts.empty else None
-        call_25d = otm_calls.iloc[(otm_calls['Est_Delta'] - 0.25).abs().argsort()[:1]].iloc[0] if not otm_calls.empty else None
-        put_10d = otm_puts.iloc[(otm_puts['Est_Delta'] - (-0.10)).abs().argsort()[:1]].iloc[0] if not otm_puts.empty else None
+        put_25d = _delta_marker(otm_puts, -0.25)
+        call_25d = _delta_marker(otm_calls, 0.25)
+        put_10d = _delta_marker(otm_puts, -0.10)
 
         # 6 Institutional Skew Metrics Calculation
-        skew_25d = round(float(put_25d['IV_Pct'] - call_25d['IV_Pct']), 1) if (put_25d is not None and call_25d is not None) else 0.0
-        fly_25d = round(float(((put_25d['IV_Pct'] + call_25d['IV_Pct']) / 2.0) - atm_iv), 1) if (put_25d is not None and call_25d is not None) else 0.0
-        skew_10d = round(float(put_10d['IV_Pct'] - atm_iv), 1) if put_10d is not None else 0.0
+        skew_25d = round(float(put_25d['IV_Pct'] - call_25d['IV_Pct']), 1) if (put_25d is not None and call_25d is not None) else None
+        fly_25d = round(float(((put_25d['IV_Pct'] + call_25d['IV_Pct']) / 2.0) - atm_iv), 1) if (put_25d is not None and call_25d is not None) else None
+        skew_10d = round(float(put_10d['IV_Pct'] - atm_iv), 1) if put_10d is not None else None
         
         if put_25d is not None and call_25d is not None:
             pct_dist = ((call_25d['strike'] - put_25d['strike']) / spot_price) * 100.0
-            skew_slope = round(float((call_25d['IV_Pct'] - put_25d['IV_Pct']) / max(pct_dist, 1.0)), 2)
-            skew_25d_sub = f"{put_25d['strike']:g}P {put_25d['IV_Pct']:.1f}% vs {call_25d['strike']:g}C {call_25d['IV_Pct']:.1f}%"
+            skew_slope = round(float((call_25d['IV_Pct'] - put_25d['IV_Pct']) / pct_dist), 2) if pct_dist > 0 else None
+            skew_25d_sub = f"Estimated {put_25d['strike']:.2f}P {put_25d['IV_Pct']:.1f}% vs {call_25d['strike']:.2f}C {call_25d['IV_Pct']:.1f}%"
         else:
-            skew_slope = -0.1
-            skew_25d_sub = "N/A"
+            skew_slope = None
+            skew_25d_sub = "Insufficient 25Δ coverage"
 
-        if skew_25d > 0.5:
+        if skew_25d is None:
+            skew_25d_text = "Insufficient delta coverage"
+        elif skew_25d > 0.5:
             skew_25d_text = "Puts rich, downside bid"
         elif skew_25d < -0.5:
             skew_25d_text = "Calls rich, upside bid"
         else:
             skew_25d_text = "Flat skew / Neutral"
 
-        if fly_25d >= 1.0:
+        if fly_25d is None:
+            fly_25d_text = "Insufficient delta coverage"
+        elif fly_25d >= 1.0:
             fly_25d_text = "Elevated wing curvature"
         elif fly_25d <= -1.0:
             fly_25d_text = "Inverted curvature"
         else:
             fly_25d_text = "Little curvature"
 
-        if skew_10d >= 3.0:
+        if skew_10d is None:
+            skew_10d_text = "Insufficient delta coverage"
+        elif skew_10d >= 3.0:
             skew_10d_text = "Extreme crash hedge"
         elif skew_10d >= 1.2:
             skew_10d_text = "Crash-hedge tilt"
@@ -1263,21 +1419,29 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
         if comb_list:
             df_comb = pd.concat(comb_list).groupby('strike').mean().reset_index().sort_values('strike')
         else:
-            df_comb = calls[['strike', 'IV_Pct']].drop_duplicates().sort_values('strike')
+            # An ITM-only chain can still supply an observed ATM point.
+            df_comb = pd.DataFrame({'strike': [atm_strike], 'IV_Pct': [atm_iv]})
 
-        grid_strikes = np.sort(np.unique(np.concatenate([np.linspace(df_comb['strike'].min(), df_comb['strike'].max(), 120), [spot_price]])))
+        grid_strikes = np.union1d(df_comb['strike'].values, np.linspace(
+            df_comb['strike'].min(), df_comb['strike'].max(), 120))
         
         # Fit smooth parametric cubic skew over log-moneyness
         df_comb['m'] = np.log(df_comb['strike'] / spot_price)
         deg = min(3, len(df_comb) - 1)
-        poly_coeffs = np.polyfit(df_comb['m'].values, df_comb['IV_Pct'].values, deg)
+        poly_coeffs = np.polyfit(df_comb['m'].values, df_comb['IV_Pct'].values, deg) if deg else np.array([atm_iv])
         grid_m = np.log(grid_strikes / spot_price)
         raw_grid_ivs = np.polyval(poly_coeffs, grid_m)
         grid_ivs = np.clip(raw_grid_ivs, df_comb['IV_Pct'].min() * 0.70, df_comb['IV_Pct'].max() * 1.35)
 
-        # Split into seamless put (K <= Spot) and call (K >= Spot) curves meeting at Spot
-        put_mask = grid_strikes <= spot_price
-        call_mask = grid_strikes >= spot_price
+        # Only emit a curve where the wing has at least two observed strikes.
+        def observed_range(wing):
+            strikes = wing['strike'].drop_duplicates()
+            if len(strikes) < 2:
+                return np.zeros(grid_strikes.shape, dtype=bool)
+            return (grid_strikes >= strikes.min()) & (grid_strikes <= strikes.max())
+
+        put_mask = observed_range(otm_puts)
+        call_mask = observed_range(otm_calls)
         otm_put_curve = {
             'strikes': [round(float(s), 2) for s in grid_strikes[put_mask]],
             'iv': [round(float(iv), 2) for iv in grid_ivs[put_mask]]
@@ -1304,8 +1468,6 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
         else:
             is_call = (direction == "Bullish") if side_clean == "Buy" else (direction == "Bearish")
         target_df = (calls if is_call else puts).copy()
-        if len(target_df) < 5:
-            return None
         
         target_df['Log_Moneyness'] = np.log(target_df['strike'] / spot_price)
         
@@ -1332,14 +1494,17 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
         target_df['Bid_Edge'] = np.clip(raw_bid_edge, -6.0, 6.0).round(2)
         
         # Expected Move Context
-        exp_move = spot_price * (atm_iv / 100.0) * np.sqrt(t_years)
+        exp_move, _, move_low, move_high = _expiry_move(spot_price, atm_iv, t_years)
         target_df['Dist_From_Spot'] = target_df['strike'] - spot_price
-        target_df['Within_1_Sigma'] = target_df['Dist_From_Spot'].abs() <= exp_move
+        target_df['Within_1_Sigma'] = target_df['strike'].between(move_low, move_high)
         
-        # Tradable candidate filter: reject illiquid spreads > 35%
-        tradable = target_df[target_df['Spread_Pct'] <= 35.0].copy()
-        if tradable.empty:
-            tradable = target_df.copy()
+        # Require a usable execution-side IV even when the spread filter falls back.
+        edge_column = 'Bid_Edge' if side_clean == 'Sell' else 'Ask_Edge'
+        priced = target_df[np.isfinite(target_df[edge_column])]
+        if len(target_df) < 5 or not deg:
+            priced = priced.iloc[:0]  # Preserve the chart, but do not rank a sparse side.
+        tradable = priced[priced['Spread_Pct'] <= 35.0].copy()
+
             
         if side_clean == "Sell":
             # Target prime credit delta ~ 0.25 OTM (negative delta for Puts, positive for Calls)
@@ -1365,7 +1530,7 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
             )
             
             # Companion Defined-Risk Wing Calculation (Credit Spread Hedge)
-            wing_pool = puts if not is_call else calls
+            wing_pool = tradable
             max_w = 10.0 if ticker_symbol.upper() in ['SPY', 'QQQ', 'IWM', 'DIA'] else 5.0
             target_width = min(max_w, max(spot_price * 0.015, 1.0))
             
@@ -1391,7 +1556,7 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
                 w_ask = float(w_row['ask'])
                 width = round(abs(s_k - w_k), 2)
                 net_diff = s_bid - w_ask
-                if net_diff <= 0 or width <= 0:
+                if net_diff <= 0 or net_diff >= width or width <= 0:
                     return pd.Series([None, None, None, None, None, None])
                 credit = round(net_diff, 2)
                 risk = round(max(0.01, width - credit), 2)
@@ -1399,7 +1564,10 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
                 return pd.Series([w_k, w_ask, width, credit, risk, ror])
                 
             wing_cols = ['Wing_Strike', 'Wing_Ask', 'Spread_Width', 'Net_Credit', 'Max_Risk', 'RoR_Pct']
-            candidates[wing_cols] = candidates.apply(calc_wing, axis=1)
+            if candidates.empty:
+                candidates[wing_cols] = np.nan
+            else:
+                candidates[wing_cols] = candidates.apply(calc_wing, axis=1)
         else:
             # Prime Delta band for buyers: ~0.25 - 0.55 (sweet spot around ~0.40)
             ideal_delta = 0.40 if is_call else -0.40
@@ -1443,10 +1611,11 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
             'skew_10d_text': skew_10d_text,
             'skew_slope': skew_slope,
             'skew_slope_text': "IV pts per 1% of strike",
+            'clock_basis': _clock_basis(),
             'total_contracts': int(len(chain.calls) + len(chain.puts)) if ('chain' in locals() and hasattr(chain, 'calls')) else int(len(calls) + len(puts))
         }
         structural_markers = {
-            'atm': {'strike': atm_strike, 'iv': atm_iv},
+            'atm': {'strike': atm_strike, 'iv': atm_iv, 'source': 'quote_midpoint', 'call_iv': atm_call_iv, 'put_iv': atm_put_iv},
             'put_25d': {'strike': float(put_25d['strike']), 'iv': float(put_25d['IV_Pct'])} if put_25d is not None else None,
             'call_25d': {'strike': float(call_25d['strike']), 'iv': float(call_25d['IV_Pct'])} if call_25d is not None else None,
             'put_10d': {'strike': float(put_10d['strike']), 'iv': float(put_10d['IV_Pct'])} if put_10d is not None else None
@@ -1460,13 +1629,19 @@ def analyze_smile_and_skew(ticker_symbol, expiration, spot_price, direction="Bul
             'spot_price': spot_price,
             'dte': dte,
             'expiration': expiration,
+            'cutoff': _next_option_cutoff(round(as_of.timestamp() + remaining_days * 86400), as_of.timestamp()),
             'fetched_at': fetched_at,
-            'poly_coeffs_k': [round(float(c), 4) for c in poly_coeffs] if 'poly_coeffs' in locals() else [0, 0, 0],
+            'poly_coeffs_k': [round(float(c), 4) for c in poly_coeffs] if deg else [],
             'exp_move': exp_move,
             'dividend_yield': q,
             'side': side_clean,
             'metrics': metrics,
             'structural_markers': structural_markers,
+            'strike_iv': {
+                side: [[float(k), round(float(iv), 2), _positive_finite(provider)]
+                       for k, iv, provider in frame[['strike', 'IV_Pct', 'Provider_IV_Pct']].itertuples(index=False, name=None)]
+                for side, frame in [('calls', calls), ('puts', puts)]
+            },
             'otm_put_curve': otm_put_curve,
             'otm_call_curve': otm_call_curve,
             'otm_puts_market': otm_puts_market,
@@ -1547,7 +1722,7 @@ def get_straddle_expected_moves(ticker: str, spot_price: float = None) -> dict:
             mids = []
             for contract in (c, p):
                 bid, ask = _usable_quote(contract)
-                mid = (bid + ask) / 2 if bid is not None and ask is not None else _positive_finite(contract.get('lastPrice'))
+                mid = (bid + ask) / 2 if bid is not None and ask is not None else None
                 if mid is None:
                     return None
                 mids.append(mid)

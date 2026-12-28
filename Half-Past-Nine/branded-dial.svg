@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640" role="img" aria-label="Half Past Nine watch face at 9:30">
+<defs><radialGradient id="dial"><stop stop-color="#202b37"/><stop offset="1" stop-color="#0d131b"/></radialGradient></defs>
+<circle cx="320" cy="320" r="256" fill="url(#dial)" stroke="#c4b192" stroke-width="3"/>
+<circle cx="320" cy="320" r="244" fill="none" stroke="#6d7277"/>
+<path d="M314 87V111 M326 87V111" stroke="#ffc170" stroke-width="6"/>
+<path d="M343.41 97.23 L344.36 88.28" stroke="#89939e" stroke-width="1.6"/>
+<path d="M366.57 100.89 L368.44 92.09" stroke="#89939e" stroke-width="1.6"/>
+<path d="M389.22 106.96 L392.00 98.40" stroke="#89939e" stroke-width="1.6"/>
+<path d="M411.11 115.37 L414.77 107.14" stroke="#89939e" stroke-width="1.6"/>
+<path d="M423.50 140.73 L436.50 118.22" stroke="#ece8dc" stroke-width="7"/>
+<path d="M451.66 138.78 L456.95 131.50" stroke="#89939e" stroke-width="1.6"/>
+<path d="M469.89 153.54 L475.91 146.85" stroke="#89939e" stroke-width="1.6"/>
+<path d="M486.46 170.11 L493.15 164.09" stroke="#89939e" stroke-width="1.6"/>
+<path d="M501.22 188.34 L508.50 183.05" stroke="#89939e" stroke-width="1.6"/>
+<path d="M499.27 216.50 L521.78 203.50" stroke="#ece8dc" stroke-width="7"/>
+<path d="M524.63 228.89 L532.86 225.23" stroke="#89939e" stroke-width="1.6"/>
+<path d="M533.04 250.78 L541.60 248.00" stroke="#89939e" stroke-width="1.6"/>
+<path d="M539.11 273.43 L547.91 271.56" stroke="#89939e" stroke-width="1.6"/>
+<path d="M542.77 296.59 L551.72 295.64" stroke="#89939e" stroke-width="1.6"/>
+<path d="M527.00 320.00 L553.00 320.00" stroke="#ece8dc" stroke-width="7"/>
+<path d="M542.77 343.41 L551.72 344.36" stroke="#89939e" stroke-width="1.6"/>
+<path d="M539.11 366.57 L547.91 368.44" stroke="#89939e" stroke-width="1.6"/>
+<path d="M533.04 389.22 L541.60 392.00" stroke="#89939e" stroke-width="1.6"/>
+<path d="M524.63 411.11 L532.86 414.77" stroke="#89939e" stroke-width="1.6"/>
+<path d="M499.27 423.50 L521.78 436.50" stroke="#ece8dc" stroke-width="7"/>
+<path d="M501.22 451.66 L508.50 456.95" stroke="#89939e" stroke-width="1.6"/>
+<path d="M486.46 469.89 L493.15 475.91" stroke="#89939e" stroke-width="1.6"/>
+<path d="M469.89 486.46 L475.91 493.15" stroke="#89939e" stroke-width="1.6"/>
+<path d="M451.66 501.22 L456.95 508.50" stroke="#89939e" stroke-width="1.6"/>
+<path d="M423.50 499.27 L436.50 521.78" stroke="#ece8dc" stroke-width="7"/>
+<path d="M411.11 524.63 L414.77 532.86" stroke="#89939e" stroke-width="1.6"/>
+<path d="M389.22 533.04 L392.00 541.60" stroke="#89939e" stroke-width="1.6"/>
+<path d="M366.57 539.11 L368.44 547.91" stroke="#89939e" stroke-width="1.6"/>
+<path d="M343.41 542.77 L344.36 551.72" stroke="#89939e" stroke-width="1.6"/>
+<path d="M320.00 527.00 L320.00 553.00" stroke="#ece8dc" stroke-width="7"/>
+<path d="M296.59 542.77 L295.64 551.72" stroke="#89939e" stroke-width="1.6"/>
+<path d="M273.43 539.11 L271.56 547.91" stroke="#89939e" stroke-width="1.6"/>
+<path d="M250.78 533.04 L248.00 541.60" stroke="#89939e" stroke-width="1.6"/>
+<path d="M228.89 524.63 L225.23 532.86" stroke="#89939e" stroke-width="1.6"/>
+<path d="M216.50 499.27 L203.50 521.78" stroke="#ece8dc" stroke-width="7"/>
+<path d="M188.34 501.22 L183.05 508.50" stroke="#89939e" stroke-width="1.6"/>
+<path d="M170.11 486.46 L164.09 493.15" stroke="#89939e" stroke-width="1.6"/>
+<path d="M153.54 469.89 L146.85 475.91" stroke="#89939e" stroke-width="1.6"/>
+<path d="M138.78 451.66 L131.50 456.95" stroke="#89939e" stroke-width="1.6"/>
+<path d="M140.73 423.50 L118.22 436.50" stroke="#ece8dc" stroke-width="7"/>
+<path d="M115.37 411.11 L107.14 414.77" stroke="#89939e" stroke-width="1.6"/>
+<path d="M106.96 389.22 L98.40 392.00" stroke="#89939e" stroke-width="1.6"/>
+<path d="M100.89 366.57 L92.09 368.44" stroke="#89939e" stroke-width="1.6"/>
+<path d="M97.23 343.41 L88.28 344.36" stroke="#89939e" stroke-width="1.6"/>
+<path d="M113.00 320.00 L87.00 320.00" stroke="#ece8dc" stroke-width="7"/>
+<path d="M97.23 296.59 L88.28 295.64" stroke="#89939e" stroke-width="1.6"/>
+<path d="M100.89 273.43 L92.09 271.56" stroke="#89939e" stroke-width="1.6"/>
+<path d="M106.96 250.78 L98.40 248.00" stroke="#89939e" stroke-width="1.6"/>
+<path d="M115.37 228.89 L107.14 225.23" stroke="#89939e" stroke-width="1.6"/>
+<path d="M140.73 216.50 L118.22 203.50" stroke="#ece8dc" stroke-width="7"/>
+<path d="M138.78 188.34 L131.50 183.05" stroke="#89939e" stroke-width="1.6"/>
+<path d="M153.54 170.11 L146.85 164.09" stroke="#89939e" stroke-width="1.6"/>
+<path d="M170.11 153.54 L164.09 146.85" stroke="#89939e" stroke-width="1.6"/>
+<path d="M188.34 138.78 L183.05 131.50" stroke="#89939e" stroke-width="1.6"/>
+<path d="M216.50 140.73 L203.50 118.22" stroke="#ece8dc" stroke-width="7"/>
+<path d="M228.89 115.37 L225.23 107.14" stroke="#89939e" stroke-width="1.6"/>
+<path d="M250.78 106.96 L248.00 98.40" stroke="#89939e" stroke-width="1.6"/>
+<path d="M273.43 100.89 L271.56 92.09" stroke="#89939e" stroke-width="1.6"/>
+<path d="M296.59 97.23 L295.64 88.28" stroke="#89939e" stroke-width="1.6"/>
+<g text-anchor="middle" fill="#f4eee3" font-family="Georgia,serif">
+<text x="320" y="189" font-size="24" letter-spacing="5">HALF PAST</text>
+<text x="324" y="235" font-size="42" letter-spacing="9">NINE</text>
+</g>
+<path d="M290 255H350" stroke="#cfa36a" stroke-width="1.5"/>
+<path d="M334 324L308 308 173 281 303 329Z" fill="#eeeade" stroke="#fbf4e3" stroke-width="2"/>
+<path d="M320 294L328 319 323 499 320 524 317 499 312 319Z" fill="#ffc170"/>
+<circle cx="320" cy="320" r="13" fill="#ffc170" stroke="#101820" stroke-width="3"/>
+<circle cx="320" cy="320" r="5" fill="#19232d"/>
+</svg>

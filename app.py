@@ -63,7 +63,7 @@ app = FastAPI(title="Half Past Nine Preview API")
 
 @app.middleware("http")
 async def pin_market_publication(request: Request, call_next):
-    if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/"):
+    if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/") or request.url.path == "/api/market-clock":
         return await call_next(request)
     price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/", "/api/confluence", "/api/gamma/")) or request.url.path in {"/api/market-data", "/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
     await run_in_threadpool(restore_market, runtime, force=price_history_read)
@@ -91,6 +91,19 @@ for route in legacy.app.routes:
         app.add_api_route(route.path, route.endpoint, methods=["GET"])
 app.add_api_route("/api/options/{ticker}/forward", legacy.api_options_forward, methods=["POST"])
 app.add_api_route("/api/options/{ticker}/scenario", legacy.api_options_scenario, methods=["POST"])
+
+
+@app.get("/api/market-clock")
+def market_clock():
+    import pandas as pd
+
+    calendar = data_manager.equity_calendar()
+    now = pd.Timestamp.now(tz="UTC")
+    session = calendar.date_to_session(now.tz_convert("America/New_York").date(), direction="next")
+    if calendar.session_open(session) <= now:
+        session = calendar.next_session(session)
+    openings = [calendar.session_open(day).isoformat() for day in (session, calendar.next_session(session))]
+    return JSONResponse({"now": now.isoformat(), "openings": openings}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/preview/history/{ticker}")

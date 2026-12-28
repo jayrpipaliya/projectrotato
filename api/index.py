@@ -297,30 +297,35 @@ def api_ticker(ticker: str, horizon: str = Query("All Historical Data"), include
         from options_engine import get_straddle_expected_moves
         spot_price = float(df["Close"].iloc[-1])
         straddle_data = get_straddle_expected_moves(t_up)
-        if straddle_data and straddle_data.get('front_straddle'):
+        if straddle_data:
             spot_price = float(straddle_data.get('spot_price') or spot_price)
-            f_strad = straddle_data['front_straddle']
-            w_strad = straddle_data.get('weekly_straddle') or f_strad
+            f_strad = straddle_data.get('front_straddle')
+            w_strad = straddle_data.get('weekly_straddle')
             
-            metrics["expected_move_1d"] = f_strad['move_85']
-            metrics["expected_move_1d_pct"] = f_strad['pct_move']
-            metrics["expected_range_1d"] = [round(spot_price - f_strad['move_85'], 2), round(spot_price + f_strad['move_85'], 2)]
-            metrics["expected_range_1d_str"] = f"${spot_price - f_strad['move_85']:.2f} – ${spot_price + f_strad['move_85']:.2f}"
-            metrics["straddle_1d_cost"] = f_strad['straddle_cost']
-            metrics["straddle_1d_exp"] = straddle_data.get('front_exp')
-            metrics["straddle_1d_dte"] = straddle_data.get('front_dte')
-            metrics["straddle_1d_scaled"] = f_strad.get('is_scaled', False)
-            metrics["straddle_1d_raw_dte"] = f_strad.get('raw_dte')
+            if f_strad:
+                metrics["expected_move_1d"] = f_strad['move_85']
+                metrics["expected_move_1d_pct"] = f_strad['pct_move']
+                metrics["expected_range_1d"] = [round(spot_price - f_strad['move_85'], 2), round(spot_price + f_strad['move_85'], 2)]
+                metrics["expected_range_1d_str"] = f"${spot_price - f_strad['move_85']:.2f} – ${spot_price + f_strad['move_85']:.2f}"
+                metrics["straddle_1d_cost"] = f_strad['straddle_cost']
+                metrics["straddle_1d_exp"] = straddle_data.get('front_exp')
+                metrics["straddle_1d_dte"] = straddle_data.get('front_dte')
+                metrics["straddle_1d_scaled"] = f_strad.get('is_scaled', False)
+                metrics["straddle_1d_raw_dte"] = f_strad.get('raw_dte')
             
-            metrics["expected_move_1w"] = w_strad['move_85']
-            metrics["expected_move_1w_pct"] = w_strad['pct_move']
-            metrics["expected_range_1w"] = [round(spot_price - w_strad['move_85'], 2), round(spot_price + w_strad['move_85'], 2)]
-            metrics["expected_range_1w_str"] = f"${spot_price - w_strad['move_85']:.2f} – ${spot_price + w_strad['move_85']:.2f}"
-            metrics["straddle_1w_cost"] = w_strad['straddle_cost']
-            metrics["straddle_1w_exp"] = straddle_data.get('weekly_exp')
-            metrics["straddle_1w_dte"] = straddle_data.get('weekly_dte')
-            metrics["straddle_1w_mode"] = straddle_data.get('mode', 'EOW')
-            metrics["expected_vol_source"] = "ATM Straddle (85% Rule)"
+            if w_strad:
+                metrics["expected_move_1w"] = w_strad['move_85']
+                metrics["expected_move_1w_pct"] = w_strad['pct_move']
+                metrics["expected_range_1w"] = [round(spot_price - w_strad['move_85'], 2), round(spot_price + w_strad['move_85'], 2)]
+                metrics["expected_range_1w_str"] = f"${spot_price - w_strad['move_85']:.2f} – ${spot_price + w_strad['move_85']:.2f}"
+                metrics["straddle_1w_cost"] = w_strad['straddle_cost']
+                metrics["straddle_1w_exp"] = straddle_data.get('weekly_exp')
+                metrics["straddle_1w_dte"] = straddle_data.get('weekly_dte')
+                metrics["straddle_1w_mode"] = straddle_data.get('mode', 'EOW')
+            if f_strad and w_strad:
+                metrics["expected_vol_source"] = "ATM Straddle (85% Rule)"
+            elif f_strad or w_strad:
+                metrics["expected_vol_source"] = "Front straddle only" if f_strad else "Weekly straddle only"
     except Exception:
         pass
     
@@ -415,7 +420,7 @@ def api_gamma_oi_history(ticker: str, days: int = Query(5)):
     except Exception as e:
         return {"error": str(e)}
 
-_FORWARD_FIELDS = ("Expiration", "DTE", "ATM_IV", "Call_Bid", "Call_Ask", "Call_Bid_IV", "Call_Ask_IV", "Call_Theta")
+_FORWARD_FIELDS = ("Expiration", "DTE", "Remaining_Days", "ATM_IV", "Call_Bid", "Call_Ask", "Call_Bid_IV", "Call_Ask_IV", "Call_Theta", "Call_Mid_IV", "Close_Epoch")
 _FORWARD_LOCAL_SIGNING_KEY = secrets.token_bytes(32)
 
 
@@ -434,17 +439,19 @@ def _sign_forward_snapshot(ticker, chains, issued_at):
 def _forward_pair(front, back):
     from options_engine import compute_forward_iv
 
-    dte1, dte2 = int(front["DTE"]), int(back["DTE"])
-    mid, mid_status = compute_forward_iv(dte1, dte2, front.get("ATM_IV"), back.get("ATM_IV"))
+    dte1 = front.get("Remaining_Days") or front["DTE"]
+    dte2 = back.get("Remaining_Days") or back["DTE"]
+    mid, mid_status = None, "missing_quotes"
     front_bid, front_ask = front.get("Call_Bid"), front.get("Call_Ask")
     back_bid, back_ask = back.get("Call_Bid"), back.get("Call_Ask")
     quote, debit, quote_status = None, None, "missing_quotes"
     if (all(v is not None and math.isfinite(v) and v > 0 for v in (front_bid, front_ask, back_bid, back_ask))
             and front_bid <= front_ask and back_bid <= back_ask):
+        mid, mid_status = compute_forward_iv(dte1, dte2, front.get("Call_Mid_IV"), back.get("Call_Mid_IV"))
         quote, quote_status = compute_forward_iv(dte1, dte2, front.get("Call_Bid_IV"), back.get("Call_Ask_IV"))
         debit = round(back_ask - front_bid, 2)
     th1, th2 = front.get("Call_Theta"), back.get("Call_Theta")
-    theta = round(abs(th1) - abs(th2), 2) if all(v is not None and math.isfinite(v) for v in (th1, th2)) else None
+    theta = th2 - th1 if mid is not None and all(v is not None and math.isfinite(v) for v in (th1, th2)) else None
     return {"mid_iv": mid, "quote_iv": quote, "mid_status": mid_status, "quote_status": quote_status,
             "net_debit": debit, "net_theta": theta}
 
@@ -460,10 +467,10 @@ class PaperOptionScenario(BaseModel):
     spot: float = Field(gt=0, le=1_000_000_000)
     strike: float = Field(gt=0, le=1_000_000_000)
     iv: float = Field(gt=0, le=500)
-    dte: int = Field(gt=0, le=730)
+    dte: float = Field(gt=0, le=731)
     spot_change: float = Field(ge=-50, le=50)
     iv_change: float = Field(ge=-50, le=50)
-    elapsed: int = Field(ge=0, le=730)
+    elapsed: float = Field(ge=0, le=731)
 
 
 @app.post("/api/options/{ticker}/scenario")
@@ -471,7 +478,7 @@ def api_options_scenario(ticker: str, payload: PaperOptionScenario):
     from options_engine import black_scholes_price, get_dividend_yield
 
     scenario_iv = payload.iv + payload.iv_change
-    if scenario_iv <= 0 or payload.elapsed > payload.dte:
+    if payload.elapsed > payload.dte or (payload.elapsed < payload.dte and scenario_iv <= 0):
         return JSONResponse({"error": "Choose positive IV and a date on or before expiration."}, status_code=422)
     spot = payload.spot * (1 + payload.spot_change / 100)
     remaining = payload.dte - payload.elapsed
@@ -485,7 +492,7 @@ def api_options_scenario(ticker: str, payload: PaperOptionScenario):
     else:
         end = max(0.0, spot - payload.strike if is_call else payload.strike - spot)
     return {"initial_value": round(float(start), 2), "scenario_value": round(float(end), 2),
-            "change": round(float(end - start), 2), "spot": round(spot, 2), "iv": round(scenario_iv, 2),
+            "change": round(float(end - start), 2), "spot": round(spot, 2), "iv": round(scenario_iv, 2) if remaining else None,
             "remaining_days": remaining}
 
 
@@ -503,24 +510,62 @@ def api_options_forward(ticker: str, payload: ForwardPairRequest):
     front, back = chains.get(payload.front), chains.get(payload.back)
     if front is None or back is None or front["DTE"] >= back["DTE"]:
         return JSONResponse({"error": "Select two distinct expirations from the same snapshot."}, status_code=422)
+    now = time.time()
+    for leg in (front, back):
+        close = leg.get("Close_Epoch")
+        if close is None:
+            continue
+        if close <= now:
+            return JSONResponse({"error": "Contract expired. Refresh the options quotes."}, status_code=409)
+        if close - now <= 3600:
+            leg["Call_Theta"] = None
     return _forward_pair(front, back)
+
+
+def _iv_hv_comparison(iv30, clean_hv, history_date):
+    comparison = {"history_date": history_date, "iv_30d": iv30, "spread_pp": None, "ratio": None}
+    if history_date and iv30 is not None and clean_hv is not None:
+        comparison["spread_pp"] = round(iv30 - clean_hv, 2)
+        comparison["ratio"] = round(iv30 / clean_hv, 2) if clean_hv > 0 else None
+    return comparison
+
+
+def _term_comparison(term_df, expiration):
+    """Next listed expiry minus selected, using a single term snapshot."""
+    result = {"term_slope": None, "term_slope_text": "Comparison unavailable",
+              "term_from": str(expiration), "term_to": None}
+    if term_df is None or term_df.empty:
+        return result
+    dates = term_df["Expiration"].astype(str).tolist()
+    if expiration not in dates:
+        return result
+    index = dates.index(expiration)
+    if index + 1 == len(dates):
+        result["term_slope_text"] = "No later expiry"
+        return result
+    result["term_to"] = dates[index + 1]
+    pair = term_df["ATM_IV"].iloc[index:index + 2]
+    if all(pd.notna(v) and math.isfinite(float(v)) and float(v)>0 for v in pair):
+        result["term_slope"] = round(float(pair.iloc[1]) - float(pair.iloc[0]), 2)
+        result["term_slope_text"] = f"{dates[index + 1]} minus {expiration}"
+    return result
 
 
 @app.get("/api/options/{ticker}")
 def api_options(ticker: str, direction: str = Query(None), side: str = Query(None), expiration: str = Query(None), refresh: bool = False):
     try:
         t_up = ticker.upper()
-        from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, constant_maturity_iv, fetch_term_structure
-        df_hist = load_ticker_data(t_up)
-        hvs = compute_realized_volatilities(df_hist, ticker_symbol=t_up)
-        clean_hv = float(hvs.get('HV_30_clean', hvs.get('HV_30', 20.0)))
-        hv_1y = float(hvs.get('HV_252', hvs.get('HV_1Y', 20.0)))
+        from options_engine import analyze_smile_and_skew, compare_iv_to_realized_volatility, compute_realized_volatilities, constant_maturity_iv, fetch_term_structure, volatility_history
+        df_hist = volatility_history(load_ticker_data(t_up), t_up)
+        hvs = compute_realized_volatilities(df_hist)
+        clean_hv = hvs.get('HV_30_clean')
+        hv_1y = hvs.get('HV_252', hvs.get('HV_1Y'))
         term_df, spot_price, next_earnings = fetch_term_structure(t_up, hvs_dict=hvs, hv_benchmark=clean_hv, force_refresh=refresh)
         if term_df.empty or spot_price is None:
             return {"error": f"Live options data not available for {t_up}"}
             
         front_atm_iv = float(term_df['ATM_IV'].iloc[0])
-        iv_stats = compare_iv_to_realized_volatility(t_up, current_iv_pct=front_atm_iv)
+        iv_stats = compare_iv_to_realized_volatility(t_up, current_iv_pct=front_atm_iv, df_history=df_hist)
         
         # Enrich term_df with Term Slopes vs Front and vs Prev
         valid_exps = [str(e) for e in term_df['Expiration'].tolist()]
@@ -528,10 +573,10 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         for idx, row in term_df.iterrows():
             atm_iv = float(row['ATM_IV'])
             slope_front = round(atm_iv - front_atm_iv, 2)
-            spread_clean = round(atm_iv - clean_hv, 2)
-            spread_1y = round(atm_iv - hv_1y, 2)
-            ratio_clean = round(atm_iv / max(clean_hv, 0.1), 2)
-            ratio_1y = round(atm_iv / max(hv_1y, 0.1), 2)
+            spread_clean = round(atm_iv - clean_hv, 2) if clean_hv is not None else None
+            spread_1y = round(atm_iv - hv_1y, 2) if hv_1y is not None else None
+            ratio_clean = round(atm_iv / clean_hv, 2) if clean_hv else None
+            ratio_1y = round(atm_iv / hv_1y, 2) if hv_1y else None
             if idx == 0:
                 slope_prev = 0.0
                 struct_label = "Front Baseline"
@@ -548,6 +593,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             r_dict = row.astype(object).where(row.notna(), None).to_dict()
             r_dict['Expiration'] = str(row['Expiration'])
             r_dict['Slope_Front'] = slope_front
+            r_dict.update(_term_comparison(term_df, r_dict['Expiration']))
             r_dict['Slope_Prev'] = slope_prev
             r_dict['Spread_HV_Clean'] = spread_clean
             r_dict['Spread_HV_1Y'] = spread_1y
@@ -611,32 +657,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
         smile_payload = None
         if smile:
             metrics = dict(smile.get('metrics', {}))
-            try:
-                exps = term_df['Expiration'].tolist()
-                if chosen_exp in exps:
-                    idx = exps.index(chosen_exp)
-                    if idx + 1 < len(term_df):
-                        next_row = term_df.iloc[idx + 1]
-                        next_exp_name = str(next_row['Expiration'])
-                        next_atm = float(next_row['ATM_IV'])
-                        curr_atm = float(metrics.get('atm_iv', next_atm))
-                        t_slope = round(next_atm - curr_atm, 1)
-                        dt = pd.Timestamp(next_exp_name)
-                        short_date = dt.strftime("%b %d")
-                        metrics['term_slope'] = t_slope
-                        if abs(t_slope) <= 0.3:
-                            metrics['term_slope_text'] = f"Term flat vs {short_date}"
-                        elif t_slope > 0:
-                            metrics['term_slope_text'] = f"Near expiry cheap vs next (vs {short_date})"
-                        else:
-                            metrics['term_slope_text'] = f"Inverted / Backwardation (vs {short_date})"
-                    else:
-                        metrics['term_slope'] = 0.0
-                        metrics['term_slope_text'] = "Front cycle"
-            except Exception:
-                metrics['term_slope'] = 0.0
-                metrics['term_slope_text'] = "N/A"
-
+            metrics.update(_term_comparison(term_df, chosen_exp))
             smile_payload = {
                 "expiration": chosen_exp,
                 "fetched_at": smile.get("fetched_at"),
@@ -644,6 +665,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 "exp_move": round(smile['exp_move'], 2),
                 "metrics": metrics,
                 "structural_markers": smile.get('structural_markers', {}),
+                "strike_iv": smile.get("strike_iv", {}),
                 "otm_put_curve": smile.get('otm_put_curve', {}),
                 "otm_call_curve": smile.get('otm_call_curve', {}),
                 "otm_puts_market": smile.get('otm_puts_market', {}),
@@ -655,9 +677,9 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 "expiration": str(row['Expiration']),
                 "dte": int(row['DTE']),
                 "atm_iv": round(float(row.get('ATM_IV', 0)), 1),
-                "iv_hv_ratio": round(float(row.get('IV_HV_Ratio', 1.0)), 2),
-                "exp_move_pct": round(float(row.get('Expected_Move_Pct', 0)), 1),
-                "exp_move_dollars": round(float(row.get('Expected_Move', 0)), 2),
+                "iv_hv_ratio": row.get('IV_HV_Ratio'),
+                "exp_move_pct": row.get('Expected_Move_Pct'),
+                "exp_move_dollars": row.get('Expected_Move'),
                 "spans_earnings": bool(row.get('Spans_Earnings', False)),
                 "structure": row.get('Structure', 'Flat'),
                 "slope_front": row.get('Slope_Front', 0.0),
@@ -683,16 +705,18 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 fwd_mid, fwd_exec = pair["mid_iv"], pair["quote_iv"]
                 if fwd_mid is None or fwd_exec is None:
                     continue
-                iv1_mid, iv2_mid = r1["ATM_IV"], r2["ATM_IV"]
+                iv1_mid, iv2_mid = r1["Call_Mid_IV"], r2["Call_Mid_IV"]
                 c1_b, c1_a = r1["Call_Bid"], r1["Call_Ask"]
                 c2_b, c2_a = r2["Call_Bid"], r2["Call_Ask"]
                 debit, net_theta = pair["net_debit"], pair["net_theta"]
 
+                if clean_hv is None:
+                    continue
                 drag = round(fwd_exec - fwd_mid, 1)
-                spread_clean = round(fwd_exec - clean_hv, 1)
-                spread_1y = round(fwd_exec - hv_1y, 1)
-                ratio_clean = round(fwd_exec / max(clean_hv, 0.1), 2)
-                ratio_1y = round(fwd_exec / max(hv_1y, 0.1), 2)
+                spread_clean = round(fwd_exec - clean_hv, 1) if clean_hv is not None else None
+                spread_1y = round(fwd_exec - hv_1y, 1) if hv_1y is not None else None
+                ratio_clean = round(fwd_exec / clean_hv, 2) if clean_hv else None
+                ratio_1y = round(fwd_exec / hv_1y, 2) if hv_1y else None
                 
                 net_debit_mid = round(((c2_b + c2_a)/2.0) - ((c1_b + c1_a)/2.0), 2)
                 slippage_cost = round(debit - net_debit_mid, 2)
@@ -700,7 +724,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 # Check Short Leg elevation: Front leg must be relatively expensive or higher than back leg
                 front_is_elevated = (iv1_mid >= clean_hv - 0.5) or (iv1_mid - iv2_mid >= 1.5)
                 front_is_near = (dte1 <= 21)
-                vol_edge = round(iv1_mid - fwd_exec, 1)
+                vol_edge = iv1_mid - fwd_exec
                 
                 # Prime Trade Criteria:
                 # 1. Front leg is elevated (or slopes down steeply to back leg)
@@ -708,8 +732,12 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                 # 3. Trader earns positive theta carry (front decays faster than back)
                 # 4. Front leg is near-term (<= 21 DTE) so decay actually accrues
                 # 5. Net debit > 0
-                is_prime = bool(front_is_elevated and (spread_clean <= -2.0 or spread_1y <= -2.0) and net_theta is not None and net_theta > 0 and debit > 0 and front_is_near)
-                
+                front_strike = r1.get("ATM_Strike")
+                same_strike = front_strike is not None and front_strike == r2.get("ATM_Strike")
+                discounted = fwd_exec <= clean_hv - 2 or (hv_1y is not None and fwd_exec <= hv_1y - 2)
+                is_prime = bool(same_strike and front_is_elevated and discounted and front_is_near
+                                and net_theta is not None and net_theta > 0 and debit > 0)
+
                 # Institutional Trade Quality Score:
                 # Rewards high spread sold vs bought, high discount vs clean HV, and near-term decay focus
                 quality_score = vol_edge + max(0.0, clean_hv - fwd_exec) + (10.0 if dte1 <= 10 else (5.0 if dte1 <= 21 else 0.0))
@@ -736,7 +764,7 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
                     'slippage_cost': slippage_cost,
                     'net_theta': net_theta,
                     'is_prime': is_prime,
-                    'score': round(quality_score, 1),
+                    'score': quality_score,
                     'strike_front': float(r1.get('ATM_Strike', 0)),
                     'strike_back': float(r2.get('ATM_Strike', 0)),
                     'front_tenor': r1.get('Benchmark_Tenor'),
@@ -748,6 +776,15 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
 
         issued_at = int(time.time())
         forward_snapshot = _sign_forward_snapshot(t_up, enriched_chains, issued_at)
+        marks, intervals = constant_maturity_iv(enriched_chains, include_intervals=True)
+        mark30 = marks.get("30", {})
+        iv30 = None if mark30.get("variance_warning") else mark30.get("iv")
+        history_date = None
+        if not df_hist.empty and "Date" in df_hist and "Close" in df_hist:
+            close = pd.to_numeric(df_hist["Close"], errors="coerce").iloc[-1]
+            if pd.notna(close) and math.isfinite(close) and close > 0:
+                history_date = pd.Timestamp(df_hist["Date"].iloc[-1]).date().isoformat()
+        comparison = _iv_hv_comparison(iv30, clean_hv, history_date)
         history = price_history_rows(df_hist)
         return clean_json({
             "ticker": t_up,
@@ -757,13 +794,15 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             "price_history_as_of": history[-1][0] if history else None,
             "spot_price": round(spot_price, 2),
             "next_earnings": next_earnings.strftime("%b %d, %Y") if next_earnings else None,
-            "clean_hv": round(clean_hv, 2),
-            "hv_1y": round(hv_1y, 2),
+            "clean_hv": clean_hv,
+            "hv_1y": hv_1y,
             "hvs": hvs,
             "iv_stats": iv_stats,
             "term_regime": term_regime,
             "term_chains": enriched_chains,
-            "constant_maturity_iv": constant_maturity_iv(enriched_chains),
+            "constant_maturity_iv": marks,
+            "variance_declines": intervals,
+            "iv_hv_comparison": comparison,
             "expirations": expirations_list,
             "selected_expiration": chosen_exp,
             "smile": smile_payload,
@@ -792,28 +831,9 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
         try:
             from options_engine import fetch_term_structure
             term_df, _, _ = fetch_term_structure(t_up)
-            if not term_df.empty and 'Expiration' in term_df.columns:
-                exps = term_df['Expiration'].tolist()
-                if expiration in exps:
-                    idx = exps.index(expiration)
-                    if idx + 1 < len(term_df):
-                        next_row = term_df.iloc[idx + 1]
-                        next_exp_name = str(next_row['Expiration'])
-                        next_atm = float(next_row['ATM_IV'])
-                        curr_atm = float(metrics.get('atm_iv', next_atm))
-                        t_slope = round(next_atm - curr_atm, 1)
-                        dt = pd.Timestamp(next_exp_name)
-                        short_date = dt.strftime("%b %d")
-                        metrics['term_slope'] = t_slope
-                        if abs(t_slope) <= 0.3:
-                            metrics['term_slope_text'] = f"Term flat vs {short_date}"
-                        elif t_slope > 0:
-                            metrics['term_slope_text'] = f"Near expiry cheap vs next (vs {short_date})"
-                        else:
-                            metrics['term_slope_text'] = f"Inverted / Backwardation (vs {short_date})"
+            metrics.update(_term_comparison(term_df, expiration))
         except Exception:
-            metrics['term_slope'] = 0.0
-            metrics['term_slope_text'] = "N/A"
+            metrics.update(_term_comparison(None, expiration))
 
         return clean_json({
             "ticker": t_up,
@@ -825,6 +845,7 @@ def api_options_smile(ticker: str, expiration: str = Query(...), direction: str 
                 "exp_move": round(smile['exp_move'], 2),
                 "metrics": metrics,
                 "structural_markers": smile.get('structural_markers', {}),
+                "strike_iv": smile.get("strike_iv", {}),
                 "otm_put_curve": smile.get('otm_put_curve', {}),
                 "otm_call_curve": smile.get('otm_call_curve', {}),
                 "otm_puts_market": smile.get('otm_puts_market', {}),

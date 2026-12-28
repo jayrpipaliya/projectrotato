@@ -37,12 +37,12 @@ class ForwardVolatilityTests(unittest.TestCase):
     def options_response(self, **back_overrides):
         front = {
             "Expiration": "2027-01-08", "DTE": 10, "ATM_IV": 40.0,
-            "ATM_Strike": 100, "Call_Bid_IV": 45.0, "Call_Ask_IV": 46.0,
+            "ATM_Strike": 100, "Call_Bid_IV": 39.0, "Call_Mid_IV": 40.0, "Call_Ask_IV": 41.0,
             "Call_Bid": 2.0, "Call_Ask": 2.1, "Call_Theta": -0.25,
         }
         back = {
             "Expiration": "2027-01-18", "DTE": 20, "ATM_IV": 35.0,
-            "ATM_Strike": 105, "Call_Bid_IV": 34.0, "Call_Ask_IV": 35.0,
+            "ATM_Strike": 100, "Call_Bid_IV": 31.0, "Call_Mid_IV": 32.0, "Call_Ask_IV": 33.0,
             "Call_Bid": 3.0, "Call_Ask": 4.0, "Call_Theta": -0.08,
             **back_overrides,
         }
@@ -56,19 +56,37 @@ class ForwardVolatilityTests(unittest.TestCase):
 
     def test_invalid_quotes_and_variance_do_not_rank(self):
         for marks, mid_status, quote_status in (
-            ({"ATM_IV": 20, "Call_Ask_IV": 25}, "nonpositive_variance", "nonpositive_variance"),
-            ({"Call_Ask_IV": 25}, "ok", "nonpositive_variance"),
+            ({"Call_Mid_IV": 20, "Call_Ask_IV": 25}, "nonpositive_variance", "nonpositive_variance"),
+            ({"Call_Mid_IV": None}, "missing_iv", "ok"),
             ({"Call_Ask_IV": None}, "ok", "missing_iv"),
-            ({"Call_Ask": 0}, "ok", "missing_quotes"),
-            ({"Call_Ask": 2.0}, "ok", "missing_quotes"),
+            ({"Call_Ask": 0}, "missing_quotes", "missing_quotes"),
+            ({"Call_Ask": 2.0}, "missing_quotes", "missing_quotes"),
         ):
             with self.subTest(marks=marks):
                 response = self.options_response(**marks)
                 pair = self.forward_pair(response)
                 self.assertEqual((pair["mid_status"], pair["quote_status"]), (mid_status, quote_status))
-                self.assertIsNone(pair["quote_iv"])
+                if quote_status != "ok":
+                    self.assertIsNone(pair["quote_iv"])
+                if mid_status != "ok":
+                    self.assertIsNone(pair["mid_iv"])
                 self.assertEqual(response["rv_opportunities"], [])
                 json.dumps(response, allow_nan=False)
+
+    def test_provider_iv_cannot_change_mid_and_theta_is_signed(self):
+        response = self.options_response(ATM_IV=90)
+        pair = self.forward_pair(response)
+        self.assertEqual(pair["mid_iv"], self.forward_pair(self.options_response())["mid_iv"])
+        front = {"DTE": 10, "Call_Mid_IV": 40, "Call_Bid": 1, "Call_Ask": 2, "Call_Theta": .02}
+        back = dict(front, DTE=20, Call_Theta=.01)
+        self.assertAlmostEqual(self.api._forward_pair(front, back)["net_theta"], -.01)
+        back["Call_Theta"] = .0201
+        self.assertAlmostEqual(self.api._forward_pair(front, back)["net_theta"], .0001)
+
+    def test_different_strikes_are_manual_only_for_prime(self):
+        response = self.options_response(ATM_Strike=105)
+        self.assertFalse(response["rv_opportunities"][0]["is_prime"])
+        self.assertIsNotNone(self.forward_pair(response)["mid_iv"])
 
     def test_ranked_pair_uses_the_same_calculation_as_manual_view(self):
         response = self.options_response()
@@ -77,7 +95,7 @@ class ForwardVolatilityTests(unittest.TestCase):
         self.assertTrue(ranked["is_prime"])
         self.assertEqual(ranked["marks"], pair)
         self.assertNotIn("forward_pairs", response)
-        self.assertAlmostEqual(pair["mid_iv"], ((35**2 * 20 - 40**2 * 10) / 10)**0.5, places=3)
+        self.assertAlmostEqual(pair["mid_iv"], ((32**2 * 20 - 40**2 * 10) / 10)**0.5, places=3)
         self.assertEqual(ranked["fwd_exec"], round(pair["quote_iv"], 1))
 
     def forward_pair(self, response):
@@ -85,11 +103,41 @@ class ForwardVolatilityTests(unittest.TestCase):
         return self.api.api_options_forward("SPY", self.api.ForwardPairRequest(
             snapshot=response["forward_snapshot"], front="2027-01-08", back="2027-01-18"))
 
+    def test_signed_pair_rechecks_clock_before_five_minute_timeout(self):
+        now = int(time.time())
+        rows = [dict(Expiration=date, Close_Epoch=now+delay, DTE=days, Call_Theta=theta,
+                     Call_Bid=1., Call_Ask=2., Call_Mid_IV=20., Call_Bid_IV=19., Call_Ask_IV=21.)
+                for date, delay, days, theta in [('2027-01-08', 3601, 0, -.2), ('2027-01-18', 864001, 10, -.1)]]
+        for delay in (3601, 10):
+            rows[0]['Close_Epoch'] = now + delay
+            snapshot = self.api._sign_forward_snapshot('SPY', rows, now)
+            with patch.object(self.api.time, 'time', return_value=now+11):
+                result = self.forward_pair({'forward_snapshot': snapshot})
+            if delay == 10:
+                self.assertEqual(result.status_code, 409)
+            else:
+                self.assertIsNone(result['net_theta'])
+                self.assertIsNotNone(result['mid_iv'])
+
     def test_expired_options_snapshot_requires_refresh(self):
         response = self.options_response()
         with patch.object(self.api.time, "time", return_value=self.api.time.time() + 301):
             result = self.forward_pair(response)
         self.assertEqual(result.status_code, 409)
+
+    def test_paper_low_iv_and_fractional_expiry(self):
+        def scenario(**changes):
+            fields = dict(side="call", spot=100, strike=100, iv=.1, dte=30, spot_change=0,
+                          iv_change=0, elapsed=0)
+            fields.update(changes)
+            return self.api.api_options_scenario("SPY", self.api.PaperOptionScenario(**fields))
+        self.assertEqual(scenario()["initial_value"], .27)
+        self.assertEqual(scenario(iv=20, iv_change=-19.9)["scenario_value"], .27)
+        self.assertGreater(scenario(dte=.01, iv=20)["scenario_value"], 0)
+        self.assertEqual(scenario(side="put", dte=.25, elapsed=.25, spot_change=-5)["scenario_value"], 5)
+        self.assertEqual(scenario(elapsed=.5, dte=.25).status_code, 422)
+        self.assertEqual(scenario(iv_change=-.1).status_code, 422)
+        self.assertIsNone(scenario(elapsed=30, iv_change=-.1)["iv"])
 
     def test_paper_scenario_reprices_and_uses_intrinsic_at_expiry(self):
         request = dict(side="call", spot=100, strike=100, iv=30, dte=30, spot_change=5,
@@ -108,6 +156,57 @@ class ForwardVolatilityTests(unittest.TestCase):
         self.assertEqual(study["horizon"], 20)
         self.assertEqual(len(study["events"]), 3)
         self.assertTrue(any(event["sample_size"] > 0 for event in study["events"]))
+
+    def test_complete_realized_windows(self):
+        from options_engine import compute_realized_volatilities
+        frame = pd.DataFrame({'Close': [100 + i % 7 for i in range(253)], 'High': 110., 'Low': 99.})
+        for n in (10, 20, 30, 60, 252):
+            for size in (n, n+1):
+                marks = compute_realized_volatilities(frame.head(size))
+                expected = round(float(frame.Close.head(size).pct_change().std()*252**.5*100), 2)
+                self.assertEqual(marks[f'HV_{n}'], expected if size > n else None)
+                self.assertEqual(marks['HV_1Y'], marks['HV_252'])
+                self.assertEqual(marks['HV_30_clean'] is None, size < 31)
+                self.assertEqual(marks['Parkinson_30'] is None, size < 30)
+        self.assertTrue(all(v is None for v in compute_realized_volatilities().values()))
+        frame.loc[240, 'Close'] = None
+        frame.loc[251, 'Low'] = 0
+        marks = compute_realized_volatilities(frame)
+        self.assertIsNotNone(marks['HV_10'])
+        for key in ('HV_20', 'HV_30_clean', 'HV_1Y', 'Parkinson_30'):
+            self.assertIsNone(marks[key])
+
+    def test_spread_requires_dated_history_and_both_marks(self):
+        compare = self.api._iv_hv_comparison
+        date = "2026-12-24"
+        self.assertEqual(compare(13.07, 24.95, date)["spread_pp"], -11.88)
+        self.assertEqual(compare(20, 20, date)["spread_pp"], 0)
+        self.assertIsNone(compare(20, 0, date)["ratio"])
+        for args in [(None, 20, date), (20, None, date), (20, 15, None)]:
+            self.assertIsNone(compare(*args)["spread_pp"])
+            self.assertIsNone(compare(*args)["ratio"])
+
+    def test_supplied_history_is_authoritative(self):
+        import options_engine
+        with patch.object(options_engine.yf, 'Ticker') as provider:
+            stats = options_engine.compare_iv_to_realized_volatility('XYZ', 15, df_history=pd.DataFrame({'Close': range(1,41)}))
+            provider.assert_not_called()
+        self.assertEqual(stats['rv_sample_count'], 19)
+        self.assertIsNone(stats['iv_vs_rv_percentile'])
+
+    def test_adjacent_term_marks(self):
+        compare = self.api._term_comparison
+        dates = ['2027-01-08', '2027-01-15', '2027-01-22']
+        frame = pd.DataFrame(dict(Expiration=dates, ATM_IV=[11.2, 12.55, 12.55]))
+        first = compare(frame, dates[0])
+        self.assertEqual(first['term_slope'], 1.35)
+        self.assertEqual(first['term_to'], dates[1])
+        self.assertEqual(compare(frame, dates[1])['term_slope'], 0)
+        self.assertIsNone(compare(frame, dates[2])['term_slope'])
+        self.assertIsNone(compare(frame, 'missing')['term_slope'])
+        for value in (None, float('inf'), 0, 10.25):
+            frame.loc[1, 'ATM_IV'] = value
+            self.assertEqual(compare(frame, dates[0])['term_slope'], -.95 if value == 10.25 else None)
 
     def test_provider_infinite_quotes_serialize_as_unavailable(self):
         expiry = (pd.Timestamp.now().normalize() + pd.Timedelta(days=21)).date().isoformat()
@@ -182,7 +281,32 @@ class VolatilityComparisonTests(unittest.TestCase):
         self.assertEqual(original.attrs["fetched_at"], cached.attrs["fetched_at"])
         self.assertNotEqual(original.attrs["fetched_at"], refreshed.attrs["fetched_at"])
         self.assertEqual(refreshed.iloc[0]["Call_Bid"], 3.0)
-        self.assertEqual(refreshed.iloc[0]["ATM_IV"], 42.0)
+        self.assertGreater(refreshed.iloc[0]["ATM_IV"], original.iloc[0]["ATM_IV"])
+        self.assertAlmostEqual(refreshed.iloc[0]["ATM_Quote_Details"]["call"]["provider_iv_pct"], 42.0)
+        self.assertAlmostEqual(refreshed.iloc[0]["Call_IV"], refreshed.iloc[0]["Call_Mid_IV"], places=2)
+        self.assertAlmostEqual(refreshed.iloc[0]["ATM_IV"], (refreshed.iloc[0]["Call_IV"] + refreshed.iloc[0]["Put_IV"])/2, delta=.01)
+
+    def test_variance_declines_at_and_between_exact_marks(self):
+        def marks(*pairs):
+            rows = [{"Expiration": str(day), "DTE": day, "ATM_IV": iv} for day, iv in pairs]
+            return options_engine.constant_maturity_iv(rows, include_intervals=True)
+
+        curve, issues = marks((30, 10), (20, 90), (60, 20))
+        self.assertEqual(curve["30"]["iv"], 10)
+        self.assertTrue(curve["30"]["variance_warning"])
+        self.assertFalse(curve["60"]["variance_warning"])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual((issues[0]["lower_days"], issues[0]["upper_days"]), (20, 30))
+        curve, issues = marks((20, 90), (40, 10))
+        self.assertNotIn("30", curve)
+        self.assertEqual(len(issues), 1)
+        curve, issues = marks((30, 25), (40, 28), (50, 20), (60, 24))
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(set(curve), {"30", "60"})
+        for back in (20, 30/2**.5):
+            curve, issues = marks((30, 30 if back > 20 else 25), (60, back))
+            self.assertEqual(issues, [])
+            self.assertFalse(curve["30"]["variance_warning"])
 
     def test_constant_maturity_interpolates_total_variance_without_extrapolating(self):
         marks = options_engine.constant_maturity_iv([
@@ -193,6 +317,15 @@ class VolatilityComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(marks["30"]["iv"], ((20**2 * 20 + 30**2 * 40) / 2 / 30)**0.5, places=2)
         self.assertEqual(marks["60"]["iv"], 35)
         self.assertNotIn("90", marks)
+
+    def test_long_dated_iv_requires_surrounding_expirations(self):
+        rows = [{"DTE": days, "ATM_IV": 20, "Expiration": str(days)} for days in (100, 120, 210, 400)]
+        marks = options_engine.constant_maturity_iv(rows)
+        self.assertEqual(set(marks), {"120", "180", "360"})
+        self.assertEqual(marks["120"]["upper_expiry"], "120")
+        self.assertEqual(marks["180"]["lower_expiry"], "120")
+        self.assertEqual(marks["360"]["iv"], 20)
+        self.assertNotIn("360", options_engine.constant_maturity_iv(rows[:-1]))
 
     def test_scheduled_scan_records_session_iv_marks(self):
         def scan(*, save, iv_marks, force_refresh, allow_cached_fallback):

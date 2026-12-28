@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="112" height="112" role="img" aria-label="Half Past Nine"><g stroke="#edf0f4" fill="none" stroke-linecap="round">
+    <circle cx="56" cy="56" r="53" stroke-width="3"/>
+    <path d="M56.00 19.00 L56.00 10.00" stroke-width="4"/>
+<path d="M76.50 20.49 L79.00 16.16" stroke-width="2.5"/>
+<path d="M91.51 35.50 L95.84 33.00" stroke-width="2.5"/>
+<path d="M93.00 56.00 L102.00 56.00" stroke-width="4"/>
+<path d="M91.51 76.50 L95.84 79.00" stroke-width="2.5"/>
+<path d="M76.50 91.51 L79.00 95.84" stroke-width="2.5"/>
+<path d="M56.00 93.00 L56.00 102.00" stroke-width="4"/>
+<path d="M35.50 91.51 L33.00 95.84" stroke-width="2.5"/>
+<path d="M20.49 76.50 L16.16 79.00" stroke-width="2.5"/>
+<path d="M19.00 56.00 L10.00 56.00" stroke-width="4"/>
+<path d="M20.49 35.50 L16.16 33.00" stroke-width="2.5"/>
+<path d="M35.50 20.49 L33.00 16.16" stroke-width="2.5"/>
+    <path d="M56 56 L30 49" stroke-width="8"/>
+    <path d="M56 56 V88" stroke="#ffc170" stroke-width="5"/>
+    <circle cx="56" cy="56" r="6" fill="#ffc170" stroke="none"/>
+    <circle cx="56" cy="56" r="2" fill="#0b0e12" stroke="none"/>
+    </g></svg>

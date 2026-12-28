@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="360" viewBox="0 0 420 360" role="img" aria-label="Half Past Nine"><rect width="420" height="360" fill="#0b0e12"/><g transform="translate(114 40) scale(3)"><g fill="none" stroke-linecap="round">
+<circle cx="32" cy="32" r="29.5" stroke="#ffffff" stroke-width="3"/>
+<path d="M32 32V53" stroke="#ff899a" stroke-width="4"/>
+<path d="M32 32L16.545 27.859" stroke="#6fe1b1" stroke-width="5"/>
+</g></g><g transform="translate(113 282) scale(.5)"><g fill="none" stroke-linecap="round">
+<circle cx="32" cy="32" r="29.5" stroke="#ffffff" stroke-width="3"/>
+<path d="M32 32V53" stroke="#ff899a" stroke-width="4"/>
+<path d="M32 32L16.545 27.859" stroke="#6fe1b1" stroke-width="5"/>
+</g></g><text x="156" y="305" font-family="Inter,Arial,sans-serif" font-size="20" font-weight="600" letter-spacing="-.7" fill="#edf0f4">Half Past Nine</text></svg>

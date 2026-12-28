@@ -11,3 +11,6 @@ __pycache__/
 .github
 .vscode
 *.md
+
+Half-Past-Nine/
+/*.zip

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="480" viewBox="0 0 560 480" role="img" aria-label="Half Past Nine brass opening bell"><defs>
+<linearGradient id="steel"><stop stop-color="#654019"/><stop offset=".09" stop-color="#ebc579"/><stop offset=".18" stop-color="#a7732e"/><stop offset=".35" stop-color="#fff1bd"/><stop offset=".47" stop-color="#f1c673"/><stop offset=".7" stop-color="#996225"/><stop offset=".83" stop-color="#51300f"/><stop offset=".96" stop-color="#e1b464"/><stop offset="1" stop-color="#704415"/></linearGradient>
+<linearGradient id="shade" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".6"/><stop offset=".35" stop-color="#fff" stop-opacity="0"/><stop offset=".78" stop-color="#321a05" stop-opacity=".36"/><stop offset="1" stop-color="#fff" stop-opacity=".24"/></linearGradient>
+<radialGradient id="inside"><stop stop-color="#100902"/><stop offset=".8" stop-color="#36220f"/><stop offset="1" stop-color="#987036"/></radialGradient>
+<linearGradient id="green"><stop stop-color="#258660"/><stop offset=".32" stop-color="#a4ffce"/><stop offset=".6" stop-color="#6fe1b1"/><stop offset="1" stop-color="#198356"/></linearGradient>
+<path id="shell" d="M48 181C85 142 47 52 128 43C209 52 171 142 208 181Q128 163 48 181Z"/>
+<g id="bell">
+<circle cx="128" cy="32" r="15" stroke="url(#steel)" stroke-width="9" fill="none"/>
+<rect x="107" y="39" width="42" height="13" rx="6" fill="url(#steel)"/>
+<use href="#shell" fill="url(#steel)"/><use href="#shell" fill="url(#shade)"/>
+<path d="M68 139Q128 129 188 139M66 143Q128 133 190 143" stroke="#56340c" stroke-opacity=".45" fill="none" stroke-width="1.7"/>
+<path d="M37 191Q36 173 60 170Q128 159 196 170Q220 173 219 191Z" fill="url(#steel)"/>
+<ellipse cx="128" cy="191" rx="91" ry="15" fill="url(#inside)" stroke="url(#steel)" stroke-width="5"/>
+<path d="M128 181V240" stroke="#6fe1b1" stroke-width="5" stroke-linecap="round"/>
+<rect x="115" y="189" width="26" height="41" rx="5" fill="url(#green)" stroke="#72e6b5"/>
+</g></defs><rect width="560" height="480" fill="#0b0e12"/><use href="#bell" transform="translate(120 24) scale(1.25)"/><g transform="translate(70 354)"><use href="#bell" transform="translate(0 4) scale(.32)"/><text x="94" y="60" textLength="315" lengthAdjust="spacingAndGlyphs" font-family="Inter,Arial,sans-serif" font-size="49" font-weight="700" letter-spacing="-2" fill="#edf0f4">Half Past Nine</text></g></svg>

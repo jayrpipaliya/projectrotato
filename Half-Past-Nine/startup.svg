@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="-128 -128 256 256" role="img" aria-label="Half Past Nine, watch dial at 9:30">
+<style>@media (prefers-reduced-motion:no-preference){.hands{animation:appear .85s ease-out both}@keyframes appear{from{opacity:0}to{opacity:1}}}</style>
+<circle r="125" fill="#030405" stroke="#42474d" stroke-width="2"/>
+<g stroke="white"><path transform="rotate(0)" d="M0 -110V-89" stroke-width="6"/><path transform="rotate(30)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(60)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(90)" d="M0 -110V-89" stroke-width="6"/><path transform="rotate(120)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(150)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(180)" d="M0 -110V-89" stroke-width="6"/><path transform="rotate(210)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(240)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(270)" d="M0 -110V-89" stroke-width="6"/><path transform="rotate(300)" d="M0 -110V-97" stroke-width="4"/><path transform="rotate(330)" d="M0 -110V-97" stroke-width="4"/></g>
+<text y="-49" font-family="Arial, sans-serif" font-size="10" font-weight="bold" letter-spacing="1.5" text-anchor="middle" fill="white">HALF PAST NINE</text>
+<g class="hands" stroke-linecap="round">
+<path d="M0 0L-67.615 -18.117" stroke="#6fe1b1" stroke-width="12"/>
+<path d="M0 0V80" stroke="#ff899a" stroke-width="7"/>
+<circle r="8" fill="white"/><circle r="3.5" fill="#030405"/>
+</g></svg>

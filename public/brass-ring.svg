@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Half Past Nine brass opening bell">
+<defs>
+<linearGradient id="brass">
+<stop stop-color="#422007"/><stop offset=".042" stop-color="#ffd98b"/><stop offset=".09" stop-color="#87501a"/><stop offset=".17" stop-color="#c88a35"/><stop offset=".29" stop-color="#fff3b9"/><stop offset=".34" stop-color="#fffadd"/><stop offset=".4" stop-color="#f6cd7f"/><stop offset=".55" stop-color="#d69742"/><stop offset=".69" stop-color="#88521c"/><stop offset=".79" stop-color="#492608"/><stop offset=".86" stop-color="#774314"/><stop offset=".955" stop-color="#eeb859"/><stop offset="1" stop-color="#533112"/>
+</linearGradient>
+<linearGradient id="patina" x2="0" y2="1">
+<stop stop-color="#391600" stop-opacity=".65"/><stop offset=".13" stop-color="#fff4c0" stop-opacity=".35"/><stop offset=".43" stop-color="#ffd889" stop-opacity="0"/><stop offset=".77" stop-color="#351700" stop-opacity=".36"/><stop offset=".93" stop-color="#ec9f31" stop-opacity=".16"/><stop offset="1" stop-color="#321500" stop-opacity=".65"/>
+</linearGradient>
+<radialGradient id="mouth" cy=".15" r=".85"><stop stop-color="#080502"/><stop offset=".6" stop-color="#261504"/><stop offset=".9" stop-color="#633612"/><stop offset="1" stop-color="#c18840"/></radialGradient>
+<linearGradient id="jade"><stop stop-color="#0c6346"/><stop offset=".24" stop-color="#97ffd1"/><stop offset=".48" stop-color="#57dda0"/><stop offset="1" stop-color="#106849"/></linearGradient>
+<path id="body" d="M39 182C60 161 66 144 69 110C72 71 90 48 128 46C166 48 184 71 187 110C190 144 196 161 217 182Q128 161 39 182Z"/>
+<clipPath id="mask"><use href="#body"/></clipPath>
+<linearGradient id="light"><stop stop-color="white" stop-opacity="0"/><stop offset=".5" stop-color="#fff9ca" stop-opacity=".62"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+</defs><style>
+@media (prefers-reduced-motion:no-preference){
+.swing{transform-origin:128px 25px;animation:ring 1.75s .18s ease-in-out}
+.clapper{transform-origin:128px 181px;animation:lag 1.75s .18s ease-in-out}
+.shine{animation:glint 1.75s .18s ease-in-out}
+@keyframes ring{0%,100%{transform:rotate(0)}15%{transform:rotate(-13deg)}34%{transform:rotate(10deg)}52%{transform:rotate(-6deg)}69%{transform:rotate(3deg)}85%{transform:rotate(-1deg)}}
+@keyframes lag{0%,100%{transform:rotate(0)}10%{transform:rotate(16deg)}26%{transform:rotate(-20deg)}45%{transform:rotate(15deg)}62%{transform:rotate(-9deg)}79%{transform:rotate(5deg)}92%{transform:rotate(-2deg)}}
+@keyframes glint{0%,100%{opacity:0;transform:translateX(0)}15%{opacity:.7;transform:translateX(54px)}34%{opacity:.35;transform:translateX(-20px)}52%{opacity:.45;transform:translateX(28px)}69%{opacity:.16;transform:translateX(-8px)}}
+}</style>
+<g class="swing">
+<circle cx="128" cy="30" r="15" fill="none" stroke="url(#brass)" stroke-width="10"/>
+<circle cx="128" cy="30" r="17.8" fill="none" stroke="#fff0b7" stroke-opacity=".55"/>
+<rect x="106" y="38" width="44" height="13" rx="6" fill="url(#brass)"/>
+<use href="#body" fill="url(#brass)"/><use href="#body" fill="url(#patina)"/>
+<g clip-path="url(#mask)">
+<path d="M66 69Q129 59 190 69 M58 139Q128 127 198 139 M55 144Q128 132 201 144" fill="none" stroke="#502705" stroke-width="2" opacity=".7"/>
+<path d="M66 71Q129 61 190 71 M58 141Q128 129 198 141 M55 146Q128 134 201 146" fill="none" stroke="#fff2bc" opacity=".65"/>
+<path d="M54 176C97 144 61 66 125 48C82 72 108 145 89 176Z" fill="#fff9ce" opacity=".21"/>
+<rect class="shine" x="70" y="44" width="54" height="140" fill="url(#light)" opacity="0"/>
+</g>
+<path d="M31 190Q32 175 47 172Q128 157 209 172Q224 175 225 190Z" fill="url(#brass)"/>
+<path d="M36 179Q128 157 220 179" stroke="#fff1b7" stroke-width="1.5" fill="none" opacity=".78"/>
+<ellipse cx="128" cy="191" rx="95" ry="17" fill="url(#mouth)" stroke="url(#brass)" stroke-width="5"/>
+<path d="M34 193C48 212 208 212 222 193" fill="none" stroke="#ffe198" stroke-width="1.6"/>
+<g class="clapper">
+<path d="M128 181V240" stroke="#60dda6" stroke-width="5" stroke-linecap="round"/>
+<rect x="116" y="191" width="24" height="39" rx="5" fill="url(#jade)" stroke="#61e6ae"/>
+<path d="M119 196Q119 193 123 193H136" fill="none" stroke="#c9ffe7" stroke-width="1.5"/>
+</g></g></svg>
