@@ -1977,7 +1977,7 @@ function ratioStudy(pair) {
     +signed(leg.return_20d)+'</strong> 20D</span>').join('');
   const outcomes=study.events.map(row=>'<tr><th scope="row">'+safe(row.label)+'</th><td>'+contracts(row.sample_size)+'</td><td>'
     +pct(row.positive_rate)+'</td><td class="'+tone(row.median_return)+'">'+signed(row.median_return)+'</td></tr>').join('');
-  return card(pair,'Leg Returns and Historical Setups','<div class="vol-metrics">'+legs+'</div>'
+  return card(pair,'Leg Returns and Historical Setups','<div class="vol-metrics ratio-leg-returns">'+legs+'</div>'
     +'<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Leg returns and historical setups"><table class="gamma-table ratio-study-table"><thead><tr><th>Setup</th><th>Samples</th><th>Positive ratio return</th><th>Median ratio return</th></tr></thead>'
     +'<tbody>'+outcomes+'</tbody></table></div><p class="vol-chart-hint">Through '+safe(remote.freshness.as_of)+' · '+study.horizon+' sessions after each non-overlapping event.</p>','','wide in');
 }
