@@ -170,24 +170,30 @@ def api_mag7_flow():
     if any(frame.empty or not {"Date", "Close"}.issubset(frame.columns) for frame in frames.values()):
         return JSONResponse({"error": "A complete Magnificent 7 and QQQ price history is unavailable."}, status_code=503)
 
+    manifest = data_manager.current_publication()
+    assets = manifest.get("assets", {})
+    completed = data_manager.last_completed_session()
+    target = data_manager.latest_available_session()
+    for ticker, frame in frames.items():
+        info = assets.get(ticker, {})
+        valid = (frame["Date"] <= completed) & (frame["Close"] > 0) & (frame["Close"] < float("inf"))
+        if info.get("intraday") and info.get("as_of"):
+            valid &= frame["Date"] != pd.Timestamp(info["as_of"])
+        frames[ticker] = frame.loc[valid].drop_duplicates("Date", keep="last").sort_values("Date")
     common = set.intersection(*(set(frame["Date"]) for frame in frames.values()))
     dates = sorted(common)[-100:]
     if len(dates) < 2:
         return JSONResponse({"error": "Not enough shared trading sessions."}, status_code=503)
 
     as_of = dates[-1]
-    manifest = data_manager.current_publication()
-    assets = manifest.get("assets", {})
-    completed = data_manager.last_completed_session()
-    target = data_manager.latest_available_session()
     latest_dates = {ticker: frame["Date"].max() for ticker, frame in frames.items()}
-    lagging = [ticker for ticker, latest in latest_dates.items() if latest < target or
+    lagging = [ticker for ticker, latest in latest_dates.items() if latest < completed or
                (assets.get(ticker, {}).get("intraday") and latest <= completed)]
     status = ("stale" if as_of < completed or any(assets.get(ticker, {}).get("intraday") and latest_dates[ticker] <= completed for ticker in tickers)
               else "intraday" if as_of > completed else "current")
     if status == "current" and any(assets.get(ticker, {}).get("source") != "yfinance" for ticker in tickers):
         status = "saved"
-    metrics = {ticker: compute_all_metrics(frames[ticker].loc[frames[ticker]["Date"] <= as_of]) for ticker in MAG_7}
+    metrics = {ticker: compute_all_metrics(frames[ticker].loc[frames[ticker]["Date"].isin(common)], score_inputs={}) for ticker in MAG_7}
     history = {
         ticker: [{"date": date.date().isoformat(), "close": float(close)}
                  for date, close in frame.set_index("Date")["Close"].reindex(dates).items()]

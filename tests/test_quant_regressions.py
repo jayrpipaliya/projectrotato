@@ -622,6 +622,25 @@ class MarketPublicationTests(unittest.TestCase):
         self.assertEqual(response["updated_count"], 4)
         self.assertEqual(response["last_date"], "2026-12-22")
 
+    def test_mag7_excludes_partial_and_invalid_closes_from_shared_returns(self):
+        api = importlib.import_module("api.index")
+        dates = pd.bdate_range("2026-12-14", periods=7)
+        frame = self.bars(dates, [100., 101., 102., 103., 104., 105., 106.]).rename_axis("Date").reset_index()
+        benchmark = frame.copy()
+        benchmark.loc[2, "Close"] = 0
+        assets = {"QQQ": {"intraday": True, "as_of": dates[-2].date().isoformat()}}
+        with patch.object(api, "load_ticker_data", side_effect=lambda t: benchmark if t == "QQQ" else frame), patch.object(
+            data_manager, "current_publication", return_value={"assets": assets}
+        ), patch.object(data_manager, "last_completed_session", return_value=dates[-2]), patch.object(
+            data_manager, "latest_available_session", return_value=dates[-1]
+        ), patch.object(api, "compute_all_metrics", return_value={}) as metrics:
+            result = api.api_mag7_flow()
+        expected = [100., 101., 103., 104.]
+        for rows in result["history"].values():
+            self.assertEqual([r["close"] for r in rows], expected)
+        for call in metrics.call_args_list:
+            self.assertEqual(call.args[0]["Close"].tolist(), expected)
+
     def test_mag7_flow_aligns_diagnostics_and_benchmark_to_latest_shared_session(self):
         api = importlib.import_module("api.index")
         dates = ["2026-12-18", "2026-12-21", "2026-12-22"]
@@ -632,7 +651,7 @@ class MarketPublicationTests(unittest.TestCase):
         def load(ticker):
             return history.iloc[:-1] if ticker == "QQQ" else history
 
-        def metrics(frame):
+        def metrics(frame, **kwargs):
             return {"date": frame["Date"].iloc[-1].date().isoformat(), "close": frame["Close"].iloc[-1]}
 
         with patch.object(api, "load_ticker_data", side_effect=load), patch.object(api, "compute_all_metrics", side_effect=metrics), patch.object(

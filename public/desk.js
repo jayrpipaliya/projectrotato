@@ -1748,7 +1748,7 @@ function flowTable(title,subtitle,tickers,mega=false) {
     const m=mega?(mag7FlowSnapshot?.metrics[t]||data.bias.assets.find(asset=>asset.ticker===t)?.metrics):sectorMetric(t);
     const a=m?{close:m.close,day:m.pct_1d,week:m.pct_5d,month:m.pct_20d,status:m.tech_status}:null;
     if(!m||!a) return '';
-    const edge=m.edge_match;
+    const edge=mega&&m.edge_match?.matches_current&&m.edge_match.sample_size>=10?m.edge_match:null;
     const values=[money(a.close),flowChange(a.day),flowChange(a.week),flowChange(a.month),...(mega?[flowChange(m.dist_ema20)]:[]),flowChange(m.dist_ema50),
       Number.isFinite(m.rsi)?m.rsi.toFixed(1):'—',formatFactor(m.rvol),...(!mega?[signed(m.atr_stretch,' ATR')]:[]),signed(m.drawdown_ath),
       ...(mega?[Number.isFinite(edge?.win_rate_20d)?'<span title="'+edge.sample_size+' historical matches">'+pct(edge.win_rate_20d)+'</span>':'—',flowChange(edge?.median_return_20d)]:[])];
@@ -1786,7 +1786,7 @@ function mag7Series() {
   return {series,benchmark,common};
 }
 function normalizedFlow({series,benchmark,common}) {
-  const sessions=common.slice(-60);
+  const sessions=common.slice(-61);
   if(sessions.length<2) return card('Price performance','Normalized Returns','<p>Not enough shared sessions to plot returns.</p>');
   const benchmarkWealth=date=>mag7Relative?benchmark.get(date)/benchmark.get(sessions[0]):1;
   const scaled=series.map(s=>({...s,values:sessions.map(date=>(s.prices.get(date)/s.prices.get(sessions[0])/benchmarkWealth(date)-1)*100)}));
@@ -1801,7 +1801,7 @@ function normalizedFlow({series,benchmark,common}) {
   const lines=visible.map(s=>'<path class="flow-series" data-series-path="'+s.ticker+'" d="'+line(s.values,x,y)+'" fill="none" stroke="'+s.color+'" stroke-width="2" vector-effect="non-scaling-stroke"/>').join('');
   const baseline='<line x1="'+L+'" x2="'+R+'" y1="'+y(0)+'" y2="'+y(0)+'" stroke="var(--muted)" opacity=".48"/>';
   hoverSeries={size:sessions.length,x,y:i=>y(visible[0].values[i]),text:i=>sessions[i]+'<br>'+visible.map(s=>s.label+' '+signed(s.values[i])).join('<br>')};
-  return card(sessions.length+' shared trading sessions',mag7Relative?'Returns Relative to QQQ':'Normalized Returns',
+  return card(sessions.length+' shared closes',mag7Relative?'Returns Relative to QQQ':'Normalized Returns',
     plotFrame('Normalized returns. Use left and right arrows to inspect a session.',grid(y,ticks,pct,false),baseline+lines,axis(sessions,x,short),true)
     +'<div class="chart-note">Starts at 0% on '+short(sessions[0])+' · Through '+safe(sessions.at(-1))+' · Group starts with equal allocations</div>',selector,'flow-normalized');
 }
@@ -1812,7 +1812,7 @@ function flowPage(mega) {
   const missing=symbols.filter(t=>!sectorMetric(t)?.date);
   const date=mega?(mag7FlowSnapshot?.freshness?.as_of||group.common.at(-1)||data.prices.SPY.at(-1)[0]):(dates.length>1?'Mixed dates':dates[0]||'Unavailable');
   const title=mega?'Magnificent 7 Flow':'Index and Sector Flow';
-  const subtitle=mega?'Compare mega-cap performance, technical signals, and historical odds.':'Track index performance and rotation across sector ETFs.';
+  const subtitle=mega?'Compare completed-session returns, technical signals, and historical outcomes.':'Track index performance and rotation across sector ETFs.';
   const header=hero(mega?'Mega-cap equities':'Market rotation',title,subtitle,date,true);
   if(!data.bias?.assets.length) return header+'<div class="card empty">No technical diagnostics in this snapshot.</div>';
   const groups=data.bias.groups;
@@ -1820,7 +1820,7 @@ function flowPage(mega) {
   const controls=mega?'<div class="vol-toolbar controls"><button id="mag7-refresh" type="button">Refresh Flow</button><span class="muted" role="status">'+safe(freshnessLabel(mag7FlowSnapshot?.freshness,date))+(lagging.length?' · Awaiting '+safe(lagging.join(', ')):'')+(mag7RefreshMessage?' · '+safe(mag7RefreshMessage):'')+'</span></div>':'';
   const notice=mega?'':'<p class="muted">'+(sectorSnapshot?'Completed sessions':'Saved snapshot')+(dates.length>1?' · Check individual session dates':'')+(missing.length?' · Missing '+safe(missing.join(', ')):'')+(backendRequests.get('sector')?.status==='failed'?' · Refresh failed':'')+'</p>';
   return header+controls+notice+'<div class="flow-panels in">'+(mega
-    ?flowTable('Mega-Cap Diagnostics','Momentum and historical odds',groups.mag7,true)+normalizedFlow(group)
+    ?flowTable('Mega-Cap Diagnostics','20-session outcomes · Minimum 10 matching setups',groups.mag7,true)+normalizedFlow(group)
     :basketVelocity()+flowTable('Sector ETF Diagnostics','Technical and flow metrics',groups.sectors)+flowTable('Major Indexes','Benchmark diagnostics',groups.indexes))+'</div>';
 }
 
