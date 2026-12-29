@@ -2175,8 +2175,6 @@ function leadersPage() {
   const netGain1d = gainRows.reduce((sum, r) => sum + r.mcap_gain_1d, 0);
   const prevCap1d = gainRows.reduce((sum, r) => sum + (r.market_cap - r.mcap_gain_1d), 0);
   const capFluctuationPct = prevCap1d > 0 ? (netGain1d / prevCap1d) * 100 : NaN;
-  const peValues = rows.map(r => r.trailing_pe).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
-  const medianPe = peValues.length ? (peValues.length % 2 ? peValues[(peValues.length - 1) / 2] : (peValues[peValues.length / 2 - 1] + peValues[peValues.length / 2]) / 2) : NaN;
   const topValue = topRow ? (
     field === 'cap_rank' ? '#' + topRow.cap_rank + ' · ' + compactMoney(topRow.market_cap) :
     field === 'name' ? topRow.name :
@@ -2186,7 +2184,6 @@ function leadersPage() {
     + '<div class="gamma-kpi"><small>#1 · ' + safe(sortLabel) + '</small><strong>' + (topRow ? safe(topRow.symbol) : '—') + '</strong><small>' + safe(topValue) + '</small></div>'
     + '<div class="gamma-kpi"><small>Showing</small><strong>' + rows.length + ' / ' + base.length + '</strong><small>' + (leadersSelection.query.trim() ? 'Search filter' : 'Top 100 US equities') + '</small></div>'
     + '<div class="gamma-kpi"><small>1D Cap Fluctuation</small><strong class="' + (gainRows.length ? tone(netGain1d) : '') + '">' + (gainRows.length ? compactMoney(netGain1d, true) : '—') + '</strong><small>' + (Number.isFinite(capFluctuationPct) ? '<span class="' + tone(capFluctuationPct) + '">' + signed(capFluctuationPct) + '</span> across ' + gainRows.length + ' stocks' : 'Visible cohort') + '</small></div>'
-    + '<div class="gamma-kpi"><small>Median P/E</small><strong>' + peText(medianPe) + '</strong><small>' + peValues.length + ' positive P/E</small></div>'
     + '</section>';
 
   const rankBar = '<div class="leaders-rankbar controls" role="group" aria-label="Rank by">'
