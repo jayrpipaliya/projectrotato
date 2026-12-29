@@ -2071,7 +2071,7 @@ const starredLeaders = loadStarredLeaders();
 function saveStarredLeaders() {
   try { localStorage.setItem(STARRED_LEADERS_KEY, JSON.stringify([...starredLeaders])); } catch {}
 }
-const leadersSelection = {sort:'market_cap', dir:'desc', filter:'all', exchange:'all', unique:true, query:'', showMore:false};
+const leadersSelection = {sort:'market_cap', dir:'desc', filter:'all', exchange:'all', unique:true, query:''};
 let remoteLeaders = null;
 let leadersRefreshMessage = '';
 const leadersPrimarySorts = [
@@ -2080,26 +2080,10 @@ const leadersPrimarySorts = [
   ['trailing_pe', 'P/E ratio', 'asc'],
   ['mcap_gain_1d', 'Market Cap gain', 'desc'],
 ];
-const leadersMoreSorts = [
-  ['forward_pe', 'Forward P/E', 'asc'],
-  ['price_to_book', 'Price / Book', 'asc'],
-  ['mcap_gain_52w', '52W Cap Gain', 'desc'],
-  ['change_52w_pct', '52W %', 'desc'],
-  ['dist_50dma_pct', 'vs. 50 DMA', 'desc'],
-  ['dist_200dma_pct', 'vs. 200 DMA', 'desc'],
-  ['dd_52w_high_pct', '52W High DD', 'desc'],
-  ['rvol', 'Relative Vol', 'desc'],
-  ['fwd_eps_growth_pct', 'Fwd EPS Growth', 'desc'],
-  ['change_1d_pct', 'Today %', 'desc'],
-];
-const leadersAllSorts = [...leadersPrimarySorts, ...leadersMoreSorts];
+const leadersAllSorts = leadersPrimarySorts;
 const leadersFilterOptions = [
   ['all', 'All Top 100'],
-  ['starred', 'Starred'],
-  ['profitable', 'Profitable'],
   ['gainers_1d', '1D Gainers'],
-  ['gainers_52w', '52W Gainers'],
-  ['value', 'P/E < 25'],
 ];
 const leadersExchangeOptions = [
   ['all', 'All Exchanges'],
@@ -2123,11 +2107,7 @@ function rankedLeaders() {
   const q = leadersSelection.query.trim().toUpperCase();
   const filtered = base.filter(row => {
     if (leadersSelection.exchange !== 'all' && row.exchange !== leadersSelection.exchange) return false;
-    if (leadersSelection.filter === 'starred' && !starredLeaders.has(row.symbol)) return false;
-    if (leadersSelection.filter === 'profitable' && !(Number.isFinite(row.implied_earnings) && row.implied_earnings > 0)) return false;
     if (leadersSelection.filter === 'gainers_1d' && !(Number.isFinite(row.mcap_gain_1d) && row.mcap_gain_1d > 0)) return false;
-    if (leadersSelection.filter === 'gainers_52w' && !(Number.isFinite(row.mcap_gain_52w) && row.mcap_gain_52w > 0)) return false;
-    if (leadersSelection.filter === 'value' && !(Number.isFinite(row.trailing_pe) && row.trailing_pe > 0 && row.trailing_pe < 25)) return false;
     if (q && !row.symbol.includes(q) && !row.name.toUpperCase().includes(q) && !(row.full_name || '').toUpperCase().includes(q)) return false;
     return true;
   });
@@ -2223,7 +2203,6 @@ function leadersPage() {
     + '<div class="gamma-kpi"><small>Net 1D cap change · Median P/E</small><strong class="' + tone(netGain1d) + '">' + compactMoney(netGain1d, true) + '</strong><small>Median P/E ' + peText(medianPe) + '</small></div>'
     + '</section>';
 
-  const isMoreActive = leadersMoreSorts.some(([k]) => k === field);
   const rankBar = '<div class="leaders-rankbar controls" role="group" aria-label="Rank by">'
     + '<span class="leaders-rank-label">Rank by</span>'
     + leadersPrimarySorts.map(([key, label]) => {
@@ -2231,22 +2210,11 @@ function leadersPage() {
         const dirMark = active ? (leadersSelection.dir === 'asc' ? ' ↑' : ' ↓') : '';
         return '<button type="button" class="leaders-pill" data-leaders-sort="' + key + '" aria-pressed="' + active + '">' + label + dirMark + '</button>';
       }).join('')
-    + '<button type="button" id="leaders-more-btn" class="leaders-pill" aria-expanded="' + (leadersSelection.showMore || isMoreActive) + '" aria-pressed="' + (leadersSelection.showMore || isMoreActive) + '">' + (leadersSelection.showMore ? 'Less −' : 'More +') + '</button>'
     + '</div>';
-  const moreDrawer = (leadersSelection.showMore || isMoreActive)
-    ? '<div class="leaders-more-row controls" role="group" aria-label="Additional ranking metrics">'
-      + leadersMoreSorts.map(([key, label]) => {
-          const active = field === key;
-          const dirMark = active ? (leadersSelection.dir === 'asc' ? ' ↑' : ' ↓') : '';
-          return '<button type="button" class="leaders-pill" data-leaders-sort="' + key + '" aria-pressed="' + active + '">' + label + dirMark + '</button>';
-        }).join('')
-      + '</div>'
-    : '';
 
   const filterBar = '<div class="leaders-filters"><div class="controls" aria-label="Filter ranked list">'
     + leadersFilterOptions.map(([key, label]) =>
-      '<button type="button" data-leaders-filter="' + key + '" aria-pressed="' + (leadersSelection.filter === key) + '">'
-      + (key === 'starred' ? label + (starredLeaders.size ? ' (' + starredLeaders.size + ')' : '') : label) + '</button>'
+      '<button type="button" data-leaders-filter="' + key + '" aria-pressed="' + (leadersSelection.filter === key) + '">' + label + '</button>'
     ).join('')
     + '</div><span class="muted">Sorted by ' + safe(sortLabel) + ' (' + (leadersSelection.dir === 'asc' ? 'asc' : 'desc') + ')</span></div>';
 
@@ -2299,7 +2267,7 @@ function leadersPage() {
     ? '<div class="gamma-table-wrap leaders-table-wrap" tabindex="0" role="region" aria-label="Ranked market cap leaders"><table class="gamma-table leaders-table">' + thead + '<tbody>' + tbodyRows + '</tbody></table></div>'
     : '<p class="muted">No stocks match the selected filter criteria.</p>';
 
-  const cardBody = rankBar + moreDrawer + filterBar + tableHtml
+  const cardBody = rankBar + filterBar + tableHtml
     + '<p class="vol-chart-hint">Click any column header or Rank by pill to sort (click again to reverse). Implied TTM earnings are computed in USD as Market Cap ÷ Trailing P/E when profitable (or TTM EPS × implied shares when negative).</p>';
 
   return head + toolbar + kpis + '<div class="flow-panels in">' + card(sortLabel, 'Ranked Top 100 List', cardBody) + '</div>';
@@ -2320,11 +2288,6 @@ function bindLeaders() {
     leadersSelection.unique = !leadersSelection.unique;
     render();
     byId('leaders-unique')?.focus({preventScroll: true});
-  });
-  byId('leaders-more-btn')?.addEventListener('click', () => {
-    leadersSelection.showMore = !leadersSelection.showMore;
-    render();
-    byId('leaders-more-btn')?.focus({preventScroll: true});
   });
   byId('leaders-query')?.addEventListener('input', e => {
     const pos = e.target.selectionStart;

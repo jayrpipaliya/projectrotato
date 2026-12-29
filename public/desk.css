@@ -606,8 +606,8 @@ dialog,.tooltip{background:var(--control)}
 .leader-star:hover{color:var(--amber)}
 .leader-star[aria-pressed="true"]{background:none;border:0;color:var(--amber)}
 .leader-company{display:flex;align-items:center;gap:11px}
-.leader-logo-wrap{position:relative;width:28px;height:28px;flex:none;border-radius:50%;overflow:hidden;background:var(--control);border:1px solid var(--edge);display:grid;place-items:center}
-.leader-logo{width:100%;height:100%;object-fit:contain;background:#fff;padding:2px}
+.leader-logo-wrap{position:relative;width:30px;height:30px;flex:none;border-radius:50%;overflow:hidden;background:var(--control);border:1px solid var(--edge);display:grid;place-items:center}
+.leader-logo{width:100%;height:100%;object-fit:cover;background:#fff;transform:scale(1.22)}
 .leader-monogram{font:700 10px/1 var(--mono);color:var(--amber)}
 .leader-identity{display:grid;gap:2px;min-width:0}
 .leader-name{color:var(--text);font-weight:600;font-size:13px;line-height:1.2}
