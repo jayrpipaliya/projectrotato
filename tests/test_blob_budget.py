@@ -26,7 +26,7 @@ class BlobBudgetTests(unittest.TestCase):
                 self.assertEqual(read.call_count, 9)
             listing.assert_not_called()
 
-    def test_unchanged_bundle_skips_both_uploads(self):
+    def test_unchanged_files_skip_uploads(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(market, "get_blob_token", return_value="configured"), patch.object(
             market, "blob_put", side_effect=[{"url": "https://example.test/data"}, {"etag": "v1"}]
         ) as put:
@@ -35,3 +35,49 @@ class BlobBudgetTests(unittest.TestCase):
             previous = market.publish_market(root, files, {}, "2026-12-28", {})
             self.assertEqual(market.publish_market(root, files, {}, "2026-12-28", previous), previous)
             self.assertEqual(put.call_count, 2)
+
+    def test_lazy_restore_and_partial_publication(self):
+        objects = {}
+        reads = []
+
+        def upload(key, content, *args, **kwargs):
+            objects[key] = content
+            return {"url": "https://storage.test/" + key, "etag": "tag"}
+
+        def fetch(url, **kwargs):
+            key = url.split("storage.test/")[1]
+            reads.append(key)
+            return (objects[key], "tag") if kwargs.get("with_etag") else objects[key]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(market, "get_blob_token", return_value="token"), patch.object(
+            market, "blob_lookup", side_effect=lambda name: {"url": "https://storage.test/" + name}
+        ), patch.object(market, "blob_put", side_effect=upload) as put, patch.object(market, "blob_get", side_effect=fetch):
+            writer, reader = Path(tmp) / "writer", Path(tmp) / "reader"
+            files = {"spy_us_d.csv": b"spy", "qqq_us_d.csv": b"qqq"}
+            first = market.publish_market(writer, files, {}, "2026-12-28", {})
+            market.restore_market(reader, force=True)
+            self.assertEqual(reads, ["market/current.json"])
+            pinned = market.read_publication(reader)
+            for _ in range(2):
+                self.assertEqual(market.history_path(reader, pinned, "spy_us_d.csv").read_bytes(), b"spy")
+            self.assertEqual(len(reads), 2)
+            self.assertTrue(reads[-1].endswith("/spy_us_d.csv.gz"))
+            put.reset_mock()
+            second = market.publish_market(writer, {"qqq_us_d.csv": b"updated"}, {}, "2026-12-29", first)
+            self.assertEqual(put.call_count, 2)
+            self.assertEqual(second["files"]["spy_us_d.csv"], first["files"]["spy_us_d.csv"])
+            market.restore_market(reader, force=True)
+            new = market.read_publication(reader)
+            self.assertEqual(market.history_path(reader, new, "qqq_us_d.csv").read_bytes(), b"updated")
+            self.assertEqual(market.history_path(reader, pinned, "qqq_us_d.csv").read_bytes(), b"qqq")
+            self.assertEqual(market.history_path(reader, new, "spy_us_d.csv").read_bytes(), b"spy")
+            self.assertEqual(len(reads), 5)
+
+    def test_corrupt_download_is_never_cached(self):
+        manifest = {"files": {"spy_us_d.csv": {"version": "a" * 32, "sha256": "b" * 64}}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(market, "blob_lookup", return_value={"url": "mock"}), patch.object(
+            market, "blob_get", return_value=market.gzip.compress(b"wrong")
+        ):
+            with self.assertRaisesRegex(OSError, "checksum"):
+                market.history_path(Path(tmp), manifest, "spy_us_d.csv")
+            self.assertFalse(list(Path(tmp).rglob("*.csv")))

@@ -8,7 +8,7 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 from exchange_calendars import get_calendar
-from market_publication import publication_dir, publish_market, read_publication
+from market_publication import history_path, publish_market, read_publication
 try:
     cache_dir = "/tmp" if (os.path.exists("/tmp") or os.name != "nt") else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
     try:
@@ -71,7 +71,7 @@ def load_ticker_data(ticker: str) -> pd.DataFrame:
         manifest = current_publication()
         if manifest:
             name = ticker_clean.lower() + (".csv" if "_" in ticker_clean else "_us_d.csv")
-            published = publication_dir(Path(PROCESSED_DIR), manifest["snapshot_id"]) / name
+            published = history_path(Path(PROCESSED_DIR), manifest, name)
             if published.is_file():
                 return pd.read_csv(published, parse_dates=["Date"])
     if ticker_up in _IN_MEMORY_TICKER_DATA:
@@ -243,7 +243,16 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
     completed_session = last_completed_session()
     target_session = latest_available_session()
     assets = dict(previous.get("assets", {}))
-    histories = {ticker: load_ticker_data(ticker) for ticker in set(tickers) | set(assets)}
+    requested = set(tickers)
+    needed = requested.copy()
+    if previous.get("files"):
+        for legs in SYNTHETIC_RATIO_PAIRS.values():
+            if requested.intersection(legs):
+                needed.update(legs)
+    else:
+        # A legacy ZIP must be migrated in full before retiring its pointer.
+        needed.update(assets)
+    histories = {ticker: load_ticker_data(ticker) for ticker in needed}
     incremental = [t for t in tickers if not histories[t].empty and assets.get(t, {}).get("price_basis") == PRICE_BASIS]
     full = [t for t in tickers if t not in incremental]
     start = min((histories[t]["Date"].iloc[-1] for t in incremental), default=completed_session) - pd.Timedelta(days=10)
@@ -322,14 +331,14 @@ def sync_tickers_batch(tickers: list[str] = None, force: bool = True) -> list[di
     if any(result["status"] == "updated" for result in results):
         files = {
             f"{ticker.lower()}_us_d.csv": frame.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
-            for ticker, frame in histories.items() if not frame.empty
+            for ticker, frame in histories.items() if not frame.empty and (ticker in requested or not previous.get("files"))
         }
         adjusted = {ticker: frame for ticker, frame in histories.items()
                     if assets.get(ticker, {}).get("price_basis") == PRICE_BASIS}
         files.update(generate_synthetic_ratios(adjusted))
         for ratio in ("SPY_RSP", "QQQ_RSP", "IWM_QQQ"):
             name = f"{ratio.lower()}.csv"
-            if name not in files:
+            if name not in files and name not in previous.get("files", {}):
                 saved = load_ticker_data(ratio)
                 if not saved.empty:
                     files[name] = saved.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
