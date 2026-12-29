@@ -137,6 +137,7 @@ dialog,.tooltip{background:var(--control)}
   --mark-bg:#382014;--mark-edge:#935633;
 }
 .iv{color:var(--iv)}
+.cyan{color:#7cd0d9}
 
 :root[data-font="segoe"]{--mono:"Segoe UI",sans-serif}
 :root[data-font="arial"]{--mono:Arial,"Segoe UI",sans-serif}

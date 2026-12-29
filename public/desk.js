@@ -158,6 +158,26 @@ function axis(rows,x,format) {
 function line(values,x,y) {
   return values.map((v,i)=>(i?'L':'M')+x(i).toFixed(2)+','+y(v).toFixed(2)).join('');
 }
+function smoothLine(values,x,y) {
+  if(values.length<3) return line(values,x,y);
+  const pts=values.map((v,i)=>({x:x(i),y:y(v)}));
+  const slopes=pts.slice(1).map((p,i)=>{
+    const dx=p.x-pts[i].x;
+    return dx?(p.y-pts[i].y)/dx:0;
+  });
+  const tangents=pts.map((_,i)=>{
+    if(i===0) return slopes[0];
+    if(i===pts.length-1) return slopes[i-1];
+    const a=slopes[i-1], b=slopes[i];
+    return a*b<=0?0:2*a*b/(a+b);
+  });
+  return pts.slice(1).reduce((d,b,i)=>{
+    const a=pts[i], h=(b.x-a.x)/3;
+    return d+'C'+(a.x+h).toFixed(2)+','+(a.y+tangents[i]*h).toFixed(2)+' '
+      +(b.x-h).toFixed(2)+','+(b.y-tangents[i+1]*h).toFixed(2)+' '
+      +b.x.toFixed(2)+','+b.y.toFixed(2);
+  },'M'+pts[0].x.toFixed(2)+','+pts[0].y.toFixed(2));
+}
 let hoverSeries;
 function priceChart() {
   const all=priceRows(), r=all.slice(-state.range), last=r.at(-1);
@@ -322,9 +342,9 @@ function optionFetchTime(timestamp) {
   return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit',timeZoneName:'short'}).format(new Date(timestamp));
 }
 function volControls() {
-  const symbols=Object.keys(data.prices).sort();
+  const symbols=[...new Set([...explorerSymbols,...Object.keys(data.prices),state.symbol])].sort();
   return '<div class="vol-toolbar controls"><label>Underlying <select id="vol-symbol">'
-    +symbols.map(t=>'<option value="'+t+'" '+(state.symbol===t?'selected':'')+'>'+t+'</option>').join('')
+    +symbols.map(t=>'<option value="'+safe(t)+'" '+(state.symbol===t?'selected':'')+'>'+safe(tickerLabel(t))+'</option>').join('')
     +'</select></label><button id="vol-refresh">Refresh options</button>'
     +'<span class="muted" role="status">'+safe(volMessage||(optionSnapshots.has(state.symbol)?'Options loaded':'Saved data preview'))+'</span></div>';
 }
@@ -905,7 +925,7 @@ function bindVolatility() {
   }));
   bindPaperScenario();
   const watchSelect=(id,fn)=>byId(id)?.addEventListener('change',event=>{fn(event.target.value);render();byId(id)?.focus({preventScroll:true});});
-  watchSelect('vol-symbol',symbol=>{resetVolSelections();state.symbol=symbol;state.gammaDate='';});
+  byId('vol-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('vol-symbol')?.focus({preventScroll:true});});
   watchSelect('vol-expiry',value=>{volSelection.expiry=value;});
   watchSelect('vol-front',value=>{volSelection.front=value;volSelection.back='';});
   watchSelect('vol-back',value=>{volSelection.back=value;});
@@ -1798,7 +1818,7 @@ function normalizedFlow({series,benchmark,common}) {
     +all.map(s=>'<button data-flow-series="'+s.ticker+'" aria-pressed="'+!mutedMag7.has(s.ticker)+'"><i style="background:'+s.color+'" aria-hidden="true"></i>'+s.label+'</button>').join('');
   if(!visible.length) return card('Price performance','Normalized Returns','<p>Select a ticker to show its return.</p>',selector,'flow-normalized');
   const {y,ticks}=scale([0,...visible.flatMap(s=>s.values)]), x=i=>L+(R-L)*i/(sessions.length-1);
-  const lines=visible.map(s=>'<path class="flow-series" data-series-path="'+s.ticker+'" d="'+line(s.values,x,y)+'" fill="none" stroke="'+s.color+'" stroke-width="2" vector-effect="non-scaling-stroke"/>').join('');
+  const lines=visible.map(s=>'<path class="flow-series" data-series-path="'+s.ticker+'" d="'+smoothLine(s.values,x,y)+'" fill="none" stroke="'+s.color+'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>').join('');
   const baseline='<line x1="'+L+'" x2="'+R+'" y1="'+y(0)+'" y2="'+y(0)+'" stroke="var(--muted)" opacity=".48"/>';
   hoverSeries={size:sessions.length,x,y:i=>y(visible[0].values[i]),text:i=>sessions[i]+'<br>'+visible.map(s=>s.label+' '+signed(s.values[i])).join('<br>')};
   return card(sessions.length+' shared closes',mag7Relative?'Returns Relative to QQQ':'Normalized Returns',
@@ -2013,7 +2033,7 @@ function ratioPage() {
   const bandPct=Number.isFinite(bandSpan)&&bandSpan>0?((latestRow.close-latestRow.lower)/bandSpan*100):NaN;
   const levelsCard=card(pair,'Technical Levels',
     stat('Current ratio',fmt(latestRow.close))
-    +stat('20-day EMA',fmt(latestRow.e20))
+    +stat('20-day EMA',fmt(latestRow.e20),'cyan')
     +stat('50-day EMA',fmt(latestRow.e50),'iv')
     +stat('vs. 50-day EMA',Number.isFinite(emaDist)?signed(emaDist):'—',Number.isFinite(emaDist)?tone(emaDist):'')
     +stat('+2σ upper band',fmt(latestRow.upper),'down')
@@ -2701,15 +2721,15 @@ function render() {
 const finder=byId('finder'), query=byId('query');
 let selectionRequest=0;
 async function choose(symbol) {
-  const request=++selectionRequest;
+  const request=++selectionRequest, startRoute=route();
   if(!Object.hasOwn(data.prices,symbol)){
     if(!explorerSymbols.has(symbol)) return;
-    const picker=byId('explorer-symbol')||byId('gamma-symbol');
+    const picker=byId('explorer-symbol')||byId('gamma-symbol')||byId('vol-symbol');
     const status=finder.open?byId('results'):picker?.closest('.controls')?.querySelector('[role="status"]');
     if(status) status.textContent='Loading '+symbol+' history…';
     try {
       const history=await readBackend('preview/history/'+encodeURIComponent(symbol),{cache:'no-store'});
-      if(request!==selectionRequest || !['charts','gamma'].includes(route())) return;
+      if(request!==selectionRequest || route()!==startRoute) return;
       if(history.ticker!==symbol || !Array.isArray(history.rows) || history.rows.length<2) throw new Error('Missing history');
       data.prices[symbol]=history.rows;
     } catch {
@@ -2723,11 +2743,12 @@ async function choose(symbol) {
   state.symbol=symbol;
   state.gammaDate='';
   if(finder.open) finder.close();
-  render();
+  if(['charts','gamma','volatility'].includes(route())) render();
+  else location.hash='charts';
 }
 function results() {
   const q=query.value.trim().toUpperCase();
-  const matches=(['charts','gamma'].includes(route())?[...explorerSymbols]:Object.keys(data.prices)).filter(t=>t.includes(q)||(names[t]||'').toUpperCase().includes(q)).sort((a,b)=>(b===q)-(a===q)||a.localeCompare(b));
+  const matches=[...explorerSymbols].filter(t=>t.includes(q)||(names[t]||'').toUpperCase().includes(q)).sort((a,b)=>(b===q)-(a===q)||a.localeCompare(b));
   byId('results').innerHTML=matches.map(t=>'<button data-symbol="'+t+'">'+safe(tickerLabel(t))+'</button>').join('')||'<p>No matching symbols.</p>';
 }
 function search() {if(finder.open)return;query.value='';results();finder.showModal();query.focus();}
