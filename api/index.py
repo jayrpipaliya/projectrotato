@@ -902,6 +902,145 @@ def api_preview_history(ticker: str):
     return {"ticker": ticker, "rows": rows}
 
 
+_LEADER_SECONDARY_CLASS = {
+    "GOOG": "GOOGL",
+    "BRK-A": "BRK-B",
+    "FOX": "FOXA",
+    "NWS": "NWSA",
+    "HEI-A": "HEI",
+    "LEN-B": "LEN",
+    "BF-A": "BF-B",
+}
+
+
+def _finite_float(value):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _normalize_company_name(name: str) -> str:
+    cleaned = re.sub(
+        r"\b(inc\.?|incorporated|corp\.?|corporation|company|co\.?|plc|ltd\.?|limited|holdings?|group|new|class\s+[a-z])\b",
+        "",
+        str(name or "").lower(),
+    )
+    return re.sub(r"[^a-z0-9]+", "", cleaned)
+
+
+def _exchange_label(raw: str) -> str:
+    code = str(raw or "").upper()
+    if code in {"NMS", "NGM", "NCM"}:
+        return "NASDAQ"
+    if code in {"NYQ", "ASE", "PCX"}:
+        return "NYSE"
+    return code or "US"
+
+
+@app.get("/api/market-cap-leaders")
+def api_market_cap_leaders(force: bool = False):
+    now = time.time()
+    cached = _CACHE.get("market_cap_leaders")
+    if not force and cached and now - _CACHE.get("market_cap_leaders_time", 0) < 300:
+        return cached
+    try:
+        import yfinance as yf
+
+        query = yf.EquityQuery("and", [
+            yf.EquityQuery("eq", ["region", "us"]),
+            yf.EquityQuery("is-in", ["exchange", "NMS", "NYQ"]),
+            yf.EquityQuery("gt", ["intradaymarketcap", 10_000_000_000]),
+        ])
+        response = yf.screen(query, sortField="intradaymarketcap", sortAsc=False, size=140)
+        quotes = response.get("quotes") or []
+    except Exception as exc:
+        if cached:
+            return {**cached, "stale": True, "warning": "Live screener unavailable; showing cached rankings."}
+        return JSONResponse({"error": f"Unable to load market cap leaders: {exc}"}, status_code=503)
+
+    seen_symbols = set()
+    seen_companies = set()
+    rows = []
+    primary_count = 0
+    for item in quotes:
+        symbol = str(item.get("symbol") or "").upper().strip()
+        if not symbol or symbol in seen_symbols:
+            continue
+        if item.get("quoteType") not in (None, "EQUITY") or re.search(r"-P[A-Z]*$", symbol):
+            continue
+        market_cap = _finite_float(item.get("marketCap"))
+        price = _finite_float(item.get("regularMarketPrice"))
+        if not market_cap or market_cap <= 0 or not price or price <= 0:
+            continue
+
+        seen_symbols.add(symbol)
+        name = str(item.get("shortName") or item.get("displayName") or item.get("longName") or symbol).strip()
+        canonical_key = _LEADER_SECONDARY_CLASS.get(symbol) or _normalize_company_name(name) or symbol
+        secondary_class = symbol in _LEADER_SECONDARY_CLASS or canonical_key in seen_companies
+        if symbol not in _LEADER_SECONDARY_CLASS:
+            seen_companies.add(canonical_key)
+
+        pct_1d = _finite_float(item.get("regularMarketChangePercent"))
+        pct_52w = _finite_float(item.get("fiftyTwoWeekChangePercent"))
+        mcap_gain_1d = (
+            market_cap * (pct_1d / (100.0 + pct_1d))
+            if pct_1d is not None and (100.0 + pct_1d) > 0
+            else None
+        )
+        mcap_gain_52w = (
+            market_cap * (pct_52w / (100.0 + pct_52w))
+            if pct_52w is not None and (100.0 + pct_52w) > 0
+            else None
+        )
+        trailing_pe = _finite_float(item.get("trailingPE"))
+        forward_pe = _finite_float(item.get("forwardPE"))
+        eps_ttm = _finite_float(item.get("epsTrailingTwelveMonths"))
+        if trailing_pe is not None and trailing_pe > 0:
+            implied_earnings = market_cap / trailing_pe
+        elif eps_ttm is not None and eps_ttm < 0:
+            implied_earnings = eps_ttm * (market_cap / price)
+        else:
+            implied_earnings = None
+
+        rows.append({
+            "symbol": symbol,
+            "name": name,
+            "exchange": _exchange_label(item.get("exchange")),
+            "price": price,
+            "change_1d_pct": pct_1d,
+            "change_52w_pct": pct_52w,
+            "market_cap": market_cap,
+            "mcap_gain_1d": mcap_gain_1d,
+            "mcap_gain_52w": mcap_gain_52w,
+            "trailing_pe": trailing_pe,
+            "forward_pe": forward_pe,
+            "eps_ttm": eps_ttm,
+            "implied_earnings": implied_earnings,
+            "secondary_class": secondary_class,
+        })
+        if not secondary_class:
+            primary_count += 1
+        if primary_count >= 100 and len(rows) >= 100:
+            break
+
+    if not rows:
+        if cached:
+            return {**cached, "stale": True, "warning": "Live screener returned no eligible equities; showing cached rankings."}
+        return JSONResponse({"error": "No eligible market cap leaders returned."}, status_code=503)
+
+    payload = clean_json({
+        "leaders": rows,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "source": "yfinance_screener",
+        "total_universe": response.get("total"),
+    })
+    _CACHE["market_cap_leaders"] = payload
+    _CACHE["market_cap_leaders_time"] = now
+    return payload
+
+
 @app.get("/", response_class=HTMLResponse)
 def index_page():
     index_file = os.path.join(ROOT_DIR, "public", "index.html")

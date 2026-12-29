@@ -63,7 +63,7 @@ app = FastAPI(title="Half Past Nine Preview API")
 
 @app.middleware("http")
 async def pin_market_publication(request: Request, call_next):
-    if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/") or request.url.path == "/api/market-clock":
+    if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/") or request.url.path in {"/api/market-clock", "/api/market-cap-leaders"}:
         return await call_next(request)
     price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/", "/api/confluence", "/api/gamma/")) or request.url.path in {"/api/market-data", "/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
     await run_in_threadpool(restore_market, runtime, force=price_history_read)
@@ -80,6 +80,7 @@ async def pin_market_publication(request: Request, call_next):
 
 READ_PATHS = {
     "/api/market-data", "/api/mag7-flow", "/api/confluence", "/api/confluence/{ticker}/study", "/api/ratio/{ratio_name}", "/api/ratio-rotations",
+    "/api/market-cap-leaders",
     "/api/ticker/{ticker}", "/api/gamma/{ticker}", "/api/gamma/{ticker}/shift",
     "/api/gamma/{ticker}/heatmap", "/api/gamma/{ticker}/oi-history",
     "/api/gamma/{ticker}/history",

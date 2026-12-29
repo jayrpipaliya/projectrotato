@@ -25,7 +25,7 @@ const names = {
 };
 const explorerSymbols = new Set([...Object.keys(data.prices), ...Object.keys(names)]);
 const tickerLabel = t => names[t] ? t+' · '+names[t] : t;
-const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',developer:'About the Creator'};
+const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',leaders:'Market Cap Leaders',developer:'About the Creator'};
 const oppsSelection = {horizon:'All', regime:'All', sort:'discount', ticker:'All'};
 const selectedExpiryByTicker = new Map();
 const expandedOppTickers = new Set();
@@ -2046,6 +2046,218 @@ function ratioPage() {
     +ratioStudy(pair);
 }
 
+function compactMoney(value, isSigned = false) {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  const sign = isSigned ? (value >= 0 ? '+' : '−') : (value < 0 ? '−' : '');
+  if (abs >= 1e12) return sign + '$' + (abs / 1e12).toFixed(2) + 'T';
+  if (abs >= 1e9) return sign + '$' + (abs / 1e9).toFixed(abs >= 1e10 ? 1 : 2) + 'B';
+  if (abs >= 1e6) return sign + '$' + (abs / 1e6).toFixed(1) + 'M';
+  return sign + money(abs);
+}
+const peText = value => Number.isFinite(value) && value > 0 ? value.toFixed(1) + '×' : '—';
+const leadersSelection = {sort:'market_cap', filter:'all', exchange:'all', unique:true, query:''};
+let remoteLeaders = null;
+let leadersRefreshMessage = '';
+const leadersSortOptions = [
+  ['market_cap', 'Market Cap'],
+  ['implied_earnings', 'Earnings (TTM)'],
+  ['trailing_pe_asc', 'Lowest P/E'],
+  ['trailing_pe_desc', 'Highest P/E'],
+  ['mcap_gain_1d', '1D Cap Gain'],
+  ['mcap_gain_52w', '52W Cap Gain'],
+];
+const leadersFilterOptions = [
+  ['all', 'All Top 100'],
+  ['profitable', 'Profitable'],
+  ['gainers_1d', '1D Gainers'],
+  ['gainers_52w', '52W Gainers'],
+  ['value', 'P/E < 25'],
+];
+const leadersExchangeOptions = [
+  ['all', 'All Exchanges'],
+  ['NASDAQ', 'NASDAQ'],
+  ['NYSE', 'NYSE'],
+];
+function leaderMetricValue(row, sortKey) {
+  if (sortKey === 'trailing_pe_asc' || sortKey === 'trailing_pe_desc') {
+    return Number.isFinite(row.trailing_pe) && row.trailing_pe > 0 ? row.trailing_pe : NaN;
+  }
+  return row[sortKey];
+}
+function rankedLeaders() {
+  const raw = remoteLeaders?.leaders || [];
+  const base = raw.filter(r => !leadersSelection.unique || !r.secondary_class).slice(0, 100);
+  const q = leadersSelection.query.trim().toUpperCase();
+  const filtered = base.filter(row => {
+    if (leadersSelection.exchange !== 'all' && row.exchange !== leadersSelection.exchange) return false;
+    if (leadersSelection.filter === 'profitable' && !(Number.isFinite(row.implied_earnings) && row.implied_earnings > 0)) return false;
+    if (leadersSelection.filter === 'gainers_1d' && !(Number.isFinite(row.mcap_gain_1d) && row.mcap_gain_1d > 0)) return false;
+    if (leadersSelection.filter === 'gainers_52w' && !(Number.isFinite(row.mcap_gain_52w) && row.mcap_gain_52w > 0)) return false;
+    if (leadersSelection.filter === 'value' && !(Number.isFinite(row.trailing_pe) && row.trailing_pe > 0 && row.trailing_pe < 25)) return false;
+    if (q && !row.symbol.includes(q) && !row.name.toUpperCase().includes(q)) return false;
+    return true;
+  });
+  const sortKey = leadersSelection.sort;
+  const ascending = sortKey === 'trailing_pe_asc';
+  const sorted = [...filtered].sort((a, b) => {
+    const va = leaderMetricValue(a, sortKey);
+    const vb = leaderMetricValue(b, sortKey);
+    const fa = Number.isFinite(va), fb = Number.isFinite(vb);
+    if (fa !== fb) return fb - fa;
+    if (!fa && !fb) return b.market_cap - a.market_cap;
+    const diff = ascending ? va - vb : vb - va;
+    return diff || (b.market_cap - a.market_cap);
+  });
+  return {base, rows: sorted};
+}
+function leadersPage() {
+  const fetched = remoteLeaders?.fetched_at ? shortYear(remoteLeaders.fetched_at.slice(0, 10)) : 'Live screener';
+  const head = hero('US equity universe', 'Market Cap Leaders', 'Top 100 US-listed equities ranked by market cap, earnings, valuation, and cap gains.', fetched, true, 'UPDATED');
+  if (!remoteLeaders?.leaders?.length) {
+    const failed = backendRequests.get('leaders')?.status === 'failed';
+    const body = failed
+      ? '<div class="empty"><p>Could not load top 100 market cap data from Yahoo Finance.</p><p><button id="leaders-retry" type="button">Retry Connection</button></p></div>'
+      : '<div class="empty">Loading top 100 US equities by market cap…</div>';
+    return head + '<div class="flow-panels in">' + card('Screener', 'Top 100 Equities', body) + '</div>';
+  }
+  const {base, rows} = rankedLeaders();
+  const sortLabel = leadersSortOptions.find(([k]) => k === leadersSelection.sort)?.[1] || 'Market Cap';
+  const filterLabel = leadersFilterOptions.find(([k]) => k === leadersSelection.filter)?.[1] || 'All Top 100';
+  const statusText = (remoteLeaders.stale ? 'Cached rankings · ' : 'Live screener · ') + base.length + ' in universe'
+    + (leadersRefreshMessage ? ' · ' + leadersRefreshMessage : '')
+    + (remoteLeaders.warning ? ' · ' + remoteLeaders.warning : '');
+  const toolbar = '<div class="vol-toolbar controls leaders-toolbar">'
+    + '<div class="leaders-toolbar-group">'
+      + '<button id="leaders-refresh" type="button">Refresh Leaders</button>'
+      + '<button type="button" id="leaders-unique" aria-pressed="' + leadersSelection.unique + '">Unique companies</button>'
+      + leadersExchangeOptions.map(([val, label]) => '<button type="button" data-leaders-exchange="' + val + '" aria-pressed="' + (leadersSelection.exchange === val) + '">' + label + '</button>').join('')
+    + '</div>'
+    + '<div class="leaders-toolbar-group">'
+      + '<input id="leaders-query" class="leaders-search" type="search" placeholder="Filter ticker or name" aria-label="Filter top 100 equities" value="' + safe(leadersSelection.query) + '">'
+      + '<span class="muted" role="status">' + safe(statusText) + '</span>'
+    + '</div></div>';
+
+  const topRow = rows[0];
+  const totalCap = rows.reduce((sum, r) => sum + (Number.isFinite(r.market_cap) ? r.market_cap : 0), 0);
+  const totalEarn = rows.reduce((sum, r) => sum + (Number.isFinite(r.implied_earnings) ? r.implied_earnings : 0), 0);
+  const netGain1d = rows.reduce((sum, r) => sum + (Number.isFinite(r.mcap_gain_1d) ? r.mcap_gain_1d : 0), 0);
+  const peValues = rows.map(r => r.trailing_pe).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  const medianPe = peValues.length ? (peValues.length % 2 ? peValues[(peValues.length - 1) / 2] : (peValues[peValues.length / 2 - 1] + peValues[peValues.length / 2]) / 2) : NaN;
+  const topValue = topRow ? (
+    leadersSelection.sort === 'market_cap' ? compactMoney(topRow.market_cap) :
+    leadersSelection.sort === 'implied_earnings' ? compactMoney(topRow.implied_earnings, topRow.implied_earnings < 0) :
+    leadersSelection.sort.startsWith('trailing_pe') ? peText(topRow.trailing_pe) :
+    compactMoney(topRow[leadersSelection.sort], true)
+  ) : '—';
+  const kpis = '<section class="gamma-kpis leaders-kpis in" aria-label="Filtered list summary">'
+    + '<div class="gamma-kpi"><small>#1 · ' + safe(sortLabel) + '</small><strong>' + (topRow ? safe(topRow.symbol) : '—') + '</strong><small>' + safe(topValue) + '</small></div>'
+    + '<div class="gamma-kpi"><small>Showing</small><strong>' + rows.length + ' / ' + base.length + '</strong><small>' + safe(filterLabel) + '</small></div>'
+    + '<div class="gamma-kpi"><small>Combined cap</small><strong>' + compactMoney(totalCap) + '</strong><small>Filtered cohort</small></div>'
+    + '<div class="gamma-kpi"><small>Combined TTM earnings</small><strong class="' + (Number.isFinite(totalEarn) ? tone(totalEarn) : '') + '">' + compactMoney(totalEarn, totalEarn < 0) + '</strong><small>Implied USD (Cap / P/E)</small></div>'
+    + '<div class="gamma-kpi"><small>Net 1D cap change · Median P/E</small><strong class="' + tone(netGain1d) + '">' + compactMoney(netGain1d, true) + '</strong><small>Median P/E ' + peText(medianPe) + '</small></div>'
+    + '</section>';
+
+  const sortButtons = leadersSortOptions.map(([key, label]) =>
+    '<button type="button" data-leaders-sort="' + key + '" aria-pressed="' + (leadersSelection.sort === key) + '">' + label + '</button>'
+  ).join('');
+  const filterBar = '<div class="leaders-filters"><div class="controls" aria-label="Filter ranked list">'
+    + leadersFilterOptions.map(([key, label]) =>
+      '<button type="button" data-leaders-filter="' + key + '" aria-pressed="' + (leadersSelection.filter === key) + '">' + label + '</button>'
+    ).join('')
+    + '</div><span class="muted">Sorted by ' + safe(sortLabel) + '</span></div>';
+
+  const activeCol = leadersSelection.sort.startsWith('trailing_pe') ? 'trailing_pe' : leadersSelection.sort;
+  const cols = [
+    ['rank', '#'],
+    ['symbol', 'Company'],
+    ['price', 'Price'],
+    ['change_1d_pct', '1D %'],
+    ['market_cap', 'Market Cap'],
+    ['mcap_gain_1d', '1D Cap Gain'],
+    ['mcap_gain_52w', '52W Cap Gain'],
+    ['implied_earnings', 'TTM Earnings'],
+    ['trailing_pe', 'Trailing P/E'],
+    ['forward_pe', 'Fwd P/E'],
+    ['change_52w_pct', '52W %'],
+  ];
+  const thead = '<thead><tr>' + cols.map(([key, label]) =>
+    '<th scope="col"' + (key === activeCol ? ' class="is-sorted"' : '') + '>' + label + '</th>'
+  ).join('') + '</tr></thead>';
+
+  const tbodyRows = rows.map((row, index) => {
+    const tickerCell = explorerSymbols.has(row.symbol)
+      ? '<button type="button" data-chart-symbol="' + safe(row.symbol) + '" aria-label="Open ' + safe(row.symbol) + ' price chart">' + safe(row.symbol) + '</button>'
+      : '<strong>' + safe(row.symbol) + '</strong>';
+    const sortedCls = (key, extra = '') => (key === activeCol ? 'is-sorted ' : '') + extra;
+    return '<tr>'
+      + '<td>' + (index + 1) + '</td>'
+      + '<td>' + tickerCell + '<small>' + safe(row.name) + ' · ' + safe(row.exchange) + '</small></td>'
+      + '<td>' + money(row.price) + '</td>'
+      + '<td class="' + tone(row.change_1d_pct) + '">' + signed(row.change_1d_pct) + '</td>'
+      + '<td class="' + sortedCls('market_cap') + '">' + compactMoney(row.market_cap) + '</td>'
+      + '<td class="' + sortedCls('mcap_gain_1d', Number.isFinite(row.mcap_gain_1d) ? tone(row.mcap_gain_1d) : '') + '">' + compactMoney(row.mcap_gain_1d, true) + '</td>'
+      + '<td class="' + sortedCls('mcap_gain_52w', Number.isFinite(row.mcap_gain_52w) ? tone(row.mcap_gain_52w) : '') + '">' + compactMoney(row.mcap_gain_52w, true) + '</td>'
+      + '<td class="' + sortedCls('implied_earnings', Number.isFinite(row.implied_earnings) ? tone(row.implied_earnings) : '') + '">' + compactMoney(row.implied_earnings, Number.isFinite(row.implied_earnings) && row.implied_earnings < 0) + '</td>'
+      + '<td class="' + sortedCls('trailing_pe') + '">' + peText(row.trailing_pe) + '</td>'
+      + '<td>' + peText(row.forward_pe) + '</td>'
+      + '<td class="' + tone(row.change_52w_pct) + '">' + signed(row.change_52w_pct) + '</td>'
+      + '</tr>';
+  }).join('');
+
+  const tableHtml = rows.length
+    ? '<div class="gamma-table-wrap leaders-table-wrap" tabindex="0" role="region" aria-label="Ranked market cap leaders"><table class="gamma-table leaders-table">' + thead + '<tbody>' + tbodyRows + '</tbody></table></div>'
+    : '<p class="muted">No stocks match the selected filter criteria.</p>';
+
+  const cardBody = filterBar + tableHtml
+    + '<p class="vol-chart-hint">Implied TTM earnings are computed in USD as Market Cap ÷ Trailing P/E when profitable (or TTM EPS × implied shares when negative). 52W Cap Gain estimates dollar change using current shares and 52-week price return.</p>';
+
+  return head + toolbar + kpis + '<div class="flow-panels in">' + card(sortLabel, 'Ranked Top 100 List', cardBody, sortButtons) + '</div>';
+}
+function bindLeaders() {
+  byId('leaders-refresh')?.addEventListener('click', e => {
+    const button = e.currentTarget, key = dataKey();
+    button.disabled = true;
+    button.textContent = 'Refreshing…';
+    Promise.resolve(pendingPageLoads.get(key)).then(() => {
+      if (dataKey() === key) return loadPageData(true);
+    }).finally(() => {
+      if (button.isConnected) { button.disabled = false; button.textContent = 'Refresh Leaders'; }
+    });
+  });
+  byId('leaders-retry')?.addEventListener('click', () => loadPageData(true));
+  byId('leaders-unique')?.addEventListener('click', () => {
+    leadersSelection.unique = !leadersSelection.unique;
+    render();
+    byId('leaders-unique')?.focus({preventScroll: true});
+  });
+  byId('leaders-query')?.addEventListener('input', e => {
+    const pos = e.target.selectionStart;
+    leadersSelection.query = e.target.value;
+    render();
+    const input = byId('leaders-query');
+    if (input) {
+      input.focus({preventScroll: true});
+      if (Number.isInteger(pos)) input.setSelectionRange(pos, pos);
+    }
+  });
+  document.querySelectorAll('[data-leaders-sort]').forEach(btn => btn.addEventListener('click', () => {
+    leadersSelection.sort = btn.dataset.leadersSort;
+    render();
+    document.querySelector('[data-leaders-sort="' + leadersSelection.sort + '"]')?.focus({preventScroll: true});
+  }));
+  document.querySelectorAll('[data-leaders-filter]').forEach(btn => btn.addEventListener('click', () => {
+    leadersSelection.filter = btn.dataset.leadersFilter;
+    render();
+    document.querySelector('[data-leaders-filter="' + leadersSelection.filter + '"]')?.focus({preventScroll: true});
+  }));
+  document.querySelectorAll('[data-leaders-exchange]').forEach(btn => btn.addEventListener('click', () => {
+    leadersSelection.exchange = btn.dataset.leadersExchange;
+    render();
+    document.querySelector('[data-leaders-exchange="' + leadersSelection.exchange + '"]')?.focus({preventScroll: true});
+  }));
+}
+
 function developerPage() {
   const head = hero('About the Creator', 'Jay R. Pipaliya', 'Lead Financial Analyst', null, true);
 
@@ -2187,7 +2399,7 @@ const pendingPageLoads=new Map();
 const loadedHistories=new Set();
 function dataKey() {
   const page=route();
-  if(page==='overview'||page==='sector'||page==='mag7'||page==='opportunities') return page;
+  if(page==='overview'||page==='sector'||page==='mag7'||page==='opportunities'||page==='leaders') return page;
   if(page==='bias') return page+'/'+biasSelection.scope;
   if(page==='ratios') return page;
   if(page==='charts') return page+'/'+state.symbol+'/'+explorerSelection.horizon+'/'+explorerSelection.view;
@@ -2458,6 +2670,13 @@ async function hydrateView(page,symbol,force) {
       await loadRatios();
     }
   }
+  if(page==='leaders'){
+    if(!force) leadersRefreshMessage='';
+    const payload=await readBackend('market-cap-leaders'+(force?'?force=true':''),{cache:'no-store'});
+    if(!Array.isArray(payload.leaders)||!payload.leaders.length) throw new Error('No market cap leaders returned.');
+    remoteLeaders=payload;
+    if(force) leadersRefreshMessage='Live screener updated.';
+  }
   if(page==='charts'){
     const horizon=explorerSelection.horizon, ohlc=explorerSelection.view==='OHLC detail';
     const apiHorizon={'1Y':'1 Year','2Y':'2 Years','5Y':'5 Years',All:'All Historical Data'}[horizon];
@@ -2602,6 +2821,10 @@ async function fetchPageData(key,force) {
         ratioRefreshMessage=error.message;
         render();
       }
+      else if(page==='leaders'){
+        leadersRefreshMessage=error.message;
+        render();
+      }
       else if(page==='opportunities'||page==='gamma') render();
     }
   }
@@ -2648,6 +2871,7 @@ function render() {
   if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and estimated gamma exposure in one workspace.',(data.overview.assets.SPY?.freshness?.as_of||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
   if(page==='charts') html=tickerExplorer(date);
   if(page==='ratios') html=ratioPage();
+  if(page==='leaders') html=leadersPage();
   if(page==='volatility') html=volatilityPage(date);
   if(page==='opportunities') html=opportunitiesPage();
   if(page==='gamma') html=gammaPage(date);
@@ -2688,6 +2912,7 @@ function render() {
   }
   if(page==='volatility'){bindVolatility();bindVolStudyTips();void loadForwardPair();}
   if(page==='opportunities') bindOpportunities();
+  if(page==='leaders') bindLeaders();
   if(page==='bias') void loadBiasStudy();
   byId('explorer-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('explorer-symbol')?.focus({preventScroll:true});});
   byId('explorer-refresh')?.addEventListener('click',e=>{
@@ -2720,7 +2945,7 @@ function render() {
 }
 const finder=byId('finder'), query=byId('query');
 let selectionRequest=0;
-async function choose(symbol) {
+async function choose(symbol, {navigateToCharts=false}={}) {
   const request=++selectionRequest, startRoute=route();
   if(!Object.hasOwn(data.prices,symbol)){
     if(!explorerSymbols.has(symbol)) return;
@@ -2743,7 +2968,7 @@ async function choose(symbol) {
   state.symbol=symbol;
   state.gammaDate='';
   if(finder.open) finder.close();
-  if(['charts','gamma','volatility'].includes(route())) render();
+  if(!navigateToCharts && ['charts','gamma','volatility'].includes(route())) render();
   else location.hash='charts';
 }
 function results() {
@@ -2831,10 +3056,7 @@ document.addEventListener('click',e=>{
     return;
   }
   if(button.dataset.chartSymbol) {
-    if(state.symbol!==button.dataset.chartSymbol) resetVolSelections();
-    state.symbol=button.dataset.chartSymbol;
-    state.gammaDate='';
-    location.hash='charts';
+    choose(button.dataset.chartSymbol, {navigateToCharts:true});
     return;
   }
   if(button.dataset.symbol) {
