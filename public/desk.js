@@ -2655,7 +2655,7 @@ async function hydrateView(page,symbol,force) {
   if(page==='mag7'){
     if(!force) mag7RefreshMessage='';
     const loadFlow=async()=>{
-      const payload=await readBackend('mag7-flow',{cache:'no-store'}), date=payload.freshness?.as_of;
+      const payload=await readBackend(force?'mag7-flow?force=true':'mag7-flow',{cache:'no-store'}), date=payload.freshness?.as_of;
       const members=data.bias.groups.mag7, tickers=[...members,'QQQ'];
       if(!expiryPattern.test(date||'')||members.some(t=>payload.metrics?.[t]?.date!==date)||tickers.some(t=>{
         const rows=payload.history?.[t];
@@ -2670,9 +2670,11 @@ async function hydrateView(page,symbol,force) {
       if(!result.ok) throw new Error(result.message);
       mag7RefreshMessage=result.message;
     };
-    if(force) await refreshFlow(true);
+    if(force && mag7FlowSnapshot?.freshness?.source!=='yfinance') await refreshFlow(true);
     const payload=await loadFlow();
-    if(!force&&payload.freshness?.refresh_needed){
+    if(payload.freshness?.source==='yfinance'){
+      mag7RefreshMessage='Using validated daily closes from Yahoo Finance.';
+    }else if(!force&&payload.freshness?.refresh_needed){
       await refreshFlow(false);
       await loadFlow();
     }

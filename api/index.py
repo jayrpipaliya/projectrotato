@@ -162,8 +162,25 @@ def api_confluence(scope: str = Query("core")):
     return clean_json(get_cached_confluence(scope))
 
 
+def _mag7_session_prices(tickers, completed, force=False):
+    """Keep a validated group in memory when the publication trails the close."""
+    cached = _CACHE.get("mag7_completed")
+    if not force and cached and cached[0] == completed:
+        return cached[1]
+    bars = data_manager.yf.download(tickers, period="max", auto_adjust=True, progress=False, timeout=15)
+    result = {}
+    for ticker in tickers:
+        prices = data_manager.extract_yahoo_bars(bars, ticker)
+        prices = data_manager.validate_daily_bars(prices, completed)
+        if len(prices) < 100:
+            raise ValueError(f"Insufficient completed history for {ticker}")
+        result[ticker] = prices
+    _CACHE["mag7_completed"] = (completed, result)
+    return result
+
+
 @app.get("/api/mag7-flow")
-def api_mag7_flow():
+def api_mag7_flow(force: bool = False):
     """Return the diagnostics and return series from a single pinned market publication."""
     tickers = MAG_7 + ["QQQ"]
     frames = {ticker: load_ticker_data(ticker) for ticker in tickers}
@@ -180,6 +197,14 @@ def api_mag7_flow():
         if info.get("intraday") and info.get("as_of"):
             valid &= frame["Date"] != pd.Timestamp(info["as_of"])
         frames[ticker] = frame.loc[valid].drop_duplicates("Date", keep="last").sort_values("Date")
+    if any(frame.empty or frame["Date"].max() < completed for frame in frames.values()):
+        try:
+            frames = _mag7_session_prices(tickers, completed, force)
+        except Exception as exc:
+            print(f"Mag 7 completed history unavailable: {exc}")
+        else:
+            assets = {ticker: {"source": "yfinance"} for ticker in tickers}
+            manifest = {"assets": assets, "published_at": datetime.now(timezone.utc).isoformat()}
     common = set.intersection(*(set(frame["Date"]) for frame in frames.values()))
     dates = sorted(common)[-100:]
     if len(dates) < 2:
@@ -200,7 +225,7 @@ def api_mag7_flow():
         for ticker, frame in frames.items()
     }
     return clean_json({"metrics": metrics, "history": history, "freshness": {
-        "source": "published_market_history", "status": status, "as_of": as_of.date().isoformat(),
+        "source": "published_market_history" if manifest.get("snapshot_id") else "yfinance", "status": status, "as_of": as_of.date().isoformat(),
         "expected_session": target.date().isoformat(), "refresh_needed": bool(lagging),
         "lagging_tickers": lagging, "snapshot_id": manifest.get("snapshot_id"),
         "published_at": manifest.get("published_at"),

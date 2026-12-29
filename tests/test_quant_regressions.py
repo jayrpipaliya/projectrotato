@@ -622,7 +622,8 @@ class MarketPublicationTests(unittest.TestCase):
         self.assertEqual(response["updated_count"], 4)
         self.assertEqual(response["last_date"], "2026-12-22")
 
-    def test_mag7_excludes_partial_and_invalid_closes_from_shared_returns(self):
+    @patch("api.index._mag7_session_prices", side_effect=ValueError("offline"))
+    def test_mag7_excludes_partial_and_invalid_closes_from_shared_returns(self, fallback):
         api = importlib.import_module("api.index")
         dates = pd.bdate_range("2026-12-14", periods=7)
         frame = self.bars(dates, [100., 101., 102., 103., 104., 105., 106.]).rename_axis("Date").reset_index()
@@ -641,7 +642,8 @@ class MarketPublicationTests(unittest.TestCase):
         for call in metrics.call_args_list:
             self.assertEqual(call.args[0]["Close"].tolist(), expected)
 
-    def test_mag7_flow_aligns_diagnostics_and_benchmark_to_latest_shared_session(self):
+    @patch("api.index._mag7_session_prices", side_effect=ValueError("offline"))
+    def test_mag7_flow_aligns_diagnostics_and_benchmark_to_latest_shared_session(self, fallback):
         api = importlib.import_module("api.index")
         dates = ["2026-12-18", "2026-12-21", "2026-12-22"]
         history = self.bars(dates, [100.0, 101.0, 102.0]).rename_axis("Date").reset_index()
