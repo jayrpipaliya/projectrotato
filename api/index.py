@@ -921,15 +921,6 @@ def _finite_float(value):
     return num if math.isfinite(num) else None
 
 
-def _normalize_company_name(name: str) -> str:
-    cleaned = re.sub(
-        r"\b(inc\.?|incorporated|corp\.?|corporation|company|co\.?|plc|ltd\.?|limited|holdings?|group|new|class\s+[a-z])\b",
-        "",
-        str(name or "").lower(),
-    )
-    return re.sub(r"[^a-z0-9]+", "", cleaned)
-
-
 def _exchange_label(raw: str) -> str:
     code = str(raw or "").upper()
     if code in {"NMS", "NGM", "NCM"}:
@@ -961,7 +952,7 @@ def api_market_cap_leaders(force: bool = False):
         return JSONResponse({"error": f"Unable to load market cap leaders: {exc}"}, status_code=503)
 
     seen_symbols = set()
-    seen_companies = set()
+    quotes = sorted(quotes, key=lambda q: _finite_float(q.get("marketCap")) or 0, reverse=True)
     rows = []
     primary_count = 0
     for item in quotes:
@@ -978,10 +969,11 @@ def api_market_cap_leaders(force: bool = False):
         seen_symbols.add(symbol)
         full_name = str(item.get("shortName") or item.get("longName") or item.get("displayName") or symbol).strip()
         name = str(item.get("displayName") or full_name).strip()
-        canonical_key = _LEADER_SECONDARY_CLASS.get(symbol) or _normalize_company_name(full_name) or symbol
-        secondary_class = symbol in _LEADER_SECONDARY_CLASS or canonical_key in seen_companies
-        if symbol not in _LEADER_SECONDARY_CLASS:
-            seen_companies.add(canonical_key)
+        secondary_class = symbol in _LEADER_SECONDARY_CLASS
+        quote_time = _finite_float(item.get("regularMarketTime"))
+        quoted_at = None
+        if quote_time and 0 < quote_time < 253402300800:
+            quoted_at = datetime.fromtimestamp(quote_time, timezone.utc).isoformat()
 
         pct_1d = _finite_float(item.get("regularMarketChangePercent"))
         pct_52w = _finite_float(item.get("fiftyTwoWeekChangePercent"))
@@ -1001,7 +993,7 @@ def api_market_cap_leaders(force: bool = False):
         eps_fwd = _finite_float(item.get("epsForward"))
         if trailing_pe is not None and trailing_pe > 0:
             implied_earnings = market_cap / trailing_pe
-        elif eps_ttm is not None and eps_ttm < 0:
+        elif eps_ttm is not None:
             implied_earnings = eps_ttm * (market_cap / price)
         else:
             implied_earnings = None
@@ -1042,6 +1034,7 @@ def api_market_cap_leaders(force: bool = False):
             "fwd_eps_growth_pct": fwd_eps_growth_pct,
             "analyst_rating": item.get("averageAnalystRating"),
             "secondary_class": secondary_class,
+            "quoted_at": quoted_at,
         })
         if not secondary_class:
             primary_count += 1

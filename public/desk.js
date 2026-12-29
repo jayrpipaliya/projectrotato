@@ -2056,7 +2056,7 @@ function compactMoney(value, isSigned = false, trillionDecimals = 3) {
   return sign + money(abs);
 }
 const peText = value => Number.isFinite(value) && value > 0 ? value.toFixed(1) + '×' : '—';
-const trianglePct = value => Number.isFinite(value) ? (value >= 0 ? '▴ ' : '▾ ') + Math.abs(value).toFixed(2) + '%' : '—';
+const trianglePct = value => Number.isFinite(value) ? value===0 ? '0.00%' : (value > 0 ? '▴ ' : '▾ ') + Math.abs(value).toFixed(2) + '%' : '—';
 const STARRED_LEADERS_KEY = 'leaders-starred-v1';
 function loadStarredLeaders() {
   try {
@@ -2076,9 +2076,9 @@ let remoteLeaders = null;
 let leadersRefreshMessage = '';
 const leadersPrimarySorts = [
   ['market_cap', 'Market Cap', 'desc'],
-  ['implied_earnings', 'Earnings', 'desc'],
+  ['implied_earnings', 'Est. TTM Earnings', 'desc'],
   ['trailing_pe', 'P/E ratio', 'asc'],
-  ['mcap_gain_1d', 'Market Cap gain', 'desc'],
+  ['mcap_gain_1d', 'Est. 1D Cap Change', 'desc'],
 ];
 const leadersAllSorts = leadersPrimarySorts;
 function leaderSortField(sortKey) {
@@ -2138,8 +2138,12 @@ function formatLeaderCell(row, key) {
   return {text: safe(val), cls: ''};
 }
 function leadersPage() {
-  const fetched = remoteLeaders?.fetched_at ? shortYear(remoteLeaders.fetched_at.slice(0, 10)) : 'Live screener';
-  const head = hero('US equity universe', 'Market Cap Leaders', 'Top 100 US-listed equities ranked by market cap, earnings, valuation, and cap gains.', fetched, true, 'UPDATED');
+  const primary = (remoteLeaders?.leaders || []).filter(row=>!row.secondary_class);
+  const times = primary.map(row=>row.quoted_at).filter(t=>Number.isFinite(Date.parse(t))).sort();
+  const fetched = times.length ? optionFetchTime(times.at(-1)) : 'Unavailable';
+  const quoteRange = times.length && times[0]!==times.at(-1) ? 'Oldest quote '+optionFetchTime(times[0])+' · ' : '';
+  const missingTimes = primary.length-times.length;
+  const head = hero('US equity universe', 'Market Cap Leaders', 'Top 100 US-listed equities ranked by market cap, earnings, valuation, and estimated cap changes.', fetched, true, 'LATEST QUOTE');
   if (!remoteLeaders?.leaders?.length) {
     const failed = backendRequests.get('leaders')?.status === 'failed';
     const body = failed
@@ -2151,14 +2155,15 @@ function leadersPage() {
   const field = leaderSortField(leadersSelection.sort);
   const sortMeta = {
     cap_rank:'Rank', name:'Name', market_cap:'Market Cap', price:'Price',
-    change_1d_pct:'Today', mcap_gain_1d:'Market Cap gain', mcap_gain_52w:'52W Cap Gain',
-    implied_earnings:'Earnings', trailing_pe:'P/E ratio', forward_pe:'Forward P/E',
+    change_1d_pct:'Today', mcap_gain_1d:'Est. 1D Cap Change', mcap_gain_52w:'Est. 52W Cap Change',
+    implied_earnings:'Est. TTM Earnings', trailing_pe:'P/E ratio', forward_pe:'Forward P/E',
     price_to_book:'Price / Book', change_52w_pct:'52W %', dist_50dma_pct:'vs. 50 DMA',
     dist_200dma_pct:'vs. 200 DMA', dd_52w_high_pct:'52W High DD', rvol:'Relative Vol',
     fwd_eps_growth_pct:'Fwd EPS Growth'
   };
   const sortLabel = sortMeta[field] || 'Market Cap';
-  const statusText = (remoteLeaders.stale ? 'Cached rankings · ' : 'Live screener · ') + base.length + ' in universe'
+  const statusText = (remoteLeaders.stale || backendRequests.get('leaders')?.status==='failed' ? 'Cached rankings · ' : 'Screener · ') + base.length + ' in universe'
+    + ' · '+quoteRange+(missingTimes?missingTimes+' missing quote times · ':'')+'Retrieved '+optionFetchTime(remoteLeaders.fetched_at)
     + (leadersRefreshMessage ? ' · ' + leadersRefreshMessage : '')
     + (remoteLeaders.warning ? ' · ' : '') + (remoteLeaders.warning || '');
   const toolbar = '<div class="vol-toolbar controls leaders-toolbar">'
@@ -2183,7 +2188,7 @@ function leadersPage() {
   const kpis = '<section class="gamma-kpis leaders-kpis in" aria-label="Filtered list summary">'
     + '<div class="gamma-kpi"><small>#1 · ' + safe(sortLabel) + '</small><strong>' + (topRow ? safe(topRow.symbol) : '—') + '</strong><small>' + safe(topValue) + '</small></div>'
     + '<div class="gamma-kpi"><small>Showing</small><strong>' + rows.length + ' / ' + base.length + '</strong><small>' + (leadersSelection.query.trim() ? 'Search filter' : 'Top 100 US equities') + '</small></div>'
-    + '<div class="gamma-kpi"><small>1D Cap Fluctuation</small><strong class="' + (gainRows.length ? tone(netGain1d) : '') + '">' + (gainRows.length ? compactMoney(netGain1d, true) : '—') + '</strong><small>' + (Number.isFinite(capFluctuationPct) ? '<span class="' + tone(capFluctuationPct) + '">' + signed(capFluctuationPct) + '</span> across ' + gainRows.length + ' stocks' : 'Visible cohort') + '</small></div>'
+    + '<div class="gamma-kpi"><small>Est. 1D Cap Change</small><strong class="' + (gainRows.length ? tone(netGain1d) : '') + '">' + (gainRows.length ? compactMoney(netGain1d, true) : '—') + '</strong><small>' + (Number.isFinite(capFluctuationPct) ? '<span class="' + tone(capFluctuationPct) + '">' + signed(capFluctuationPct) + '</span> across ' + gainRows.length + ' stocks' : 'Visible cohort') + '</small></div>'
     + '</section>';
 
   const rankBar = '<div class="leaders-rankbar controls" role="group" aria-label="Rank by">'
@@ -2203,8 +2208,8 @@ function leadersPage() {
     ['market_cap', 'Market Cap', true],
     ['price', 'Price', true],
     ['change_1d_pct', 'Today', true],
-    ['mcap_gain_1d', '1D Cap Gain', true],
-    ['implied_earnings', 'Earnings', true],
+    ['mcap_gain_1d', 'Est. 1D Cap Change', true],
+    ['implied_earnings', 'Est. TTM Earnings', true],
     ['trailing_pe', 'P/E ratio', true],
     ['change_52w_pct', '52W %', true],
   ];
@@ -2246,7 +2251,7 @@ function leadersPage() {
     : '<p class="muted">No stocks match the selected filter criteria.</p>';
 
   const cardBody = rankBar + tableHtml
-    + '<p class="vol-chart-hint">Click any column header or Rank by pill to sort (click again to reverse). Implied TTM earnings are computed in USD as Market Cap ÷ Trailing P/E when profitable (or TTM EPS × implied shares when negative).</p>';
+    + '<p class="vol-chart-hint">Click any column header or Rank by pill to sort (click again to reverse). Cap changes assume a constant share count and use price returns. Estimated trailing earnings use market cap divided by trailing P/E, or trailing EPS times implied shares when P/E is unavailable.</p>';
 
   return head + toolbar + kpis + '<div class="flow-panels in">' + card(sortLabel, 'Ranked Top 100 List', cardBody) + '</div>';
 }
@@ -2719,7 +2724,7 @@ async function hydrateView(page,symbol,force) {
     const payload=await readBackend('market-cap-leaders'+(force?'?force=true':''),{cache:'no-store'});
     if(!Array.isArray(payload.leaders)||!payload.leaders.length) throw new Error('No market cap leaders returned.');
     remoteLeaders=payload;
-    if(force) leadersRefreshMessage='Live screener updated.';
+    leadersRefreshMessage=force&&!payload.stale?'Rankings retrieved.':'';
   }
   if(page==='charts'){
     const horizon=explorerSelection.horizon, ohlc=explorerSelection.view==='OHLC detail';
@@ -2866,7 +2871,7 @@ async function fetchPageData(key,force) {
         render();
       }
       else if(page==='leaders'){
-        leadersRefreshMessage=error.message;
+        leadersRefreshMessage='Refresh failed. Showing previous results.';
         render();
       }
       else if(page==='opportunities'||page==='gamma') render();
