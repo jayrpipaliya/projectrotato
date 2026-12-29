@@ -976,8 +976,9 @@ def api_market_cap_leaders(force: bool = False):
             continue
 
         seen_symbols.add(symbol)
-        name = str(item.get("shortName") or item.get("displayName") or item.get("longName") or symbol).strip()
-        canonical_key = _LEADER_SECONDARY_CLASS.get(symbol) or _normalize_company_name(name) or symbol
+        full_name = str(item.get("shortName") or item.get("longName") or item.get("displayName") or symbol).strip()
+        name = str(item.get("displayName") or full_name).strip()
+        canonical_key = _LEADER_SECONDARY_CLASS.get(symbol) or _normalize_company_name(full_name) or symbol
         secondary_class = symbol in _LEADER_SECONDARY_CLASS or canonical_key in seen_companies
         if symbol not in _LEADER_SECONDARY_CLASS:
             seen_companies.add(canonical_key)
@@ -997,6 +998,7 @@ def api_market_cap_leaders(force: bool = False):
         trailing_pe = _finite_float(item.get("trailingPE"))
         forward_pe = _finite_float(item.get("forwardPE"))
         eps_ttm = _finite_float(item.get("epsTrailingTwelveMonths"))
+        eps_fwd = _finite_float(item.get("epsForward"))
         if trailing_pe is not None and trailing_pe > 0:
             implied_earnings = market_cap / trailing_pe
         elif eps_ttm is not None and eps_ttm < 0:
@@ -1004,9 +1006,23 @@ def api_market_cap_leaders(force: bool = False):
         else:
             implied_earnings = None
 
+        price_to_book = _finite_float(item.get("priceToBook"))
+        d50 = _finite_float(item.get("fiftyDayAverageChangePercent"))
+        d200 = _finite_float(item.get("twoHundredDayAverageChangePercent"))
+        dd_high = _finite_float(item.get("fiftyTwoWeekHighChangePercent"))
+        vol_now = _finite_float(item.get("regularMarketVolume"))
+        vol_avg = _finite_float(item.get("averageDailyVolume3Month"))
+        rvol = (vol_now / vol_avg) if (vol_now is not None and vol_avg and vol_avg > 0) else None
+        fwd_eps_growth_pct = (
+            ((eps_fwd / eps_ttm) - 1.0) * 100.0
+            if (eps_fwd is not None and eps_ttm is not None and eps_ttm > 0)
+            else None
+        )
+
         rows.append({
             "symbol": symbol,
             "name": name,
+            "full_name": full_name,
             "exchange": _exchange_label(item.get("exchange")),
             "price": price,
             "change_1d_pct": pct_1d,
@@ -1018,6 +1034,13 @@ def api_market_cap_leaders(force: bool = False):
             "forward_pe": forward_pe,
             "eps_ttm": eps_ttm,
             "implied_earnings": implied_earnings,
+            "price_to_book": price_to_book,
+            "dist_50dma_pct": d50 * 100.0 if d50 is not None else None,
+            "dist_200dma_pct": d200 * 100.0 if d200 is not None else None,
+            "dd_52w_high_pct": dd_high * 100.0 if dd_high is not None else None,
+            "rvol": rvol,
+            "fwd_eps_growth_pct": fwd_eps_growth_pct,
+            "analyst_rating": item.get("averageAnalystRating"),
             "secondary_class": secondary_class,
         })
         if not secondary_class:
