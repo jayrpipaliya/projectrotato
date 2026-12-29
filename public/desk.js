@@ -2071,7 +2071,7 @@ const starredLeaders = loadStarredLeaders();
 function saveStarredLeaders() {
   try { localStorage.setItem(STARRED_LEADERS_KEY, JSON.stringify([...starredLeaders])); } catch {}
 }
-const leadersSelection = {sort:'market_cap', dir:'desc', filter:'all', exchange:'all', unique:true, query:''};
+const leadersSelection = {sort:'market_cap', dir:'desc', filter:'all', query:''};
 let remoteLeaders = null;
 let leadersRefreshMessage = '';
 const leadersPrimarySorts = [
@@ -2085,11 +2085,6 @@ const leadersFilterOptions = [
   ['all', 'All Top 100'],
   ['gainers_1d', '1D Gainers'],
 ];
-const leadersExchangeOptions = [
-  ['all', 'All Exchanges'],
-  ['NASDAQ', 'NASDAQ'],
-  ['NYSE', 'NYSE'],
-];
 function leaderSortField(sortKey) {
   return sortKey === 'trailing_pe_asc' || sortKey === 'trailing_pe_desc' ? 'trailing_pe' : sortKey;
 }
@@ -2102,11 +2097,10 @@ function leaderMetricValue(row, field) {
 }
 function rankedLeaders() {
   const raw = remoteLeaders?.leaders || [];
-  const base = raw.filter(r => !leadersSelection.unique || !r.secondary_class).slice(0, 100)
+  const base = raw.filter(r => !r.secondary_class).slice(0, 100)
     .map((row, idx) => ({...row, cap_rank: idx + 1}));
   const q = leadersSelection.query.trim().toUpperCase();
   const filtered = base.filter(row => {
-    if (leadersSelection.exchange !== 'all' && row.exchange !== leadersSelection.exchange) return false;
     if (leadersSelection.filter === 'gainers_1d' && !(Number.isFinite(row.mcap_gain_1d) && row.mcap_gain_1d > 0)) return false;
     if (q && !row.symbol.includes(q) && !row.name.toUpperCase().includes(q) && !(row.full_name || '').toUpperCase().includes(q)) return false;
     return true;
@@ -2176,8 +2170,6 @@ function leadersPage() {
   const toolbar = '<div class="vol-toolbar controls leaders-toolbar">'
     + '<div class="leaders-toolbar-group">'
       + '<button id="leaders-refresh" type="button">Refresh Leaders</button>'
-      + '<button type="button" id="leaders-unique" aria-pressed="' + leadersSelection.unique + '">Unique companies</button>'
-      + leadersExchangeOptions.map(([val, label]) => '<button type="button" data-leaders-exchange="' + val + '" aria-pressed="' + (leadersSelection.exchange === val) + '">' + label + '</button>').join('')
     + '</div>'
     + '<div class="leaders-toolbar-group">'
       + '<input id="leaders-query" class="leaders-search" type="search" placeholder="Filter ticker or name" aria-label="Filter top 100 equities" value="' + safe(leadersSelection.query) + '">'
@@ -2185,9 +2177,10 @@ function leadersPage() {
     + '</div></div>';
 
   const topRow = rows[0];
-  const totalCap = rows.reduce((sum, r) => sum + (Number.isFinite(r.market_cap) ? r.market_cap : 0), 0);
-  const totalEarn = rows.reduce((sum, r) => sum + (Number.isFinite(r.implied_earnings) ? r.implied_earnings : 0), 0);
-  const netGain1d = rows.reduce((sum, r) => sum + (Number.isFinite(r.mcap_gain_1d) ? r.mcap_gain_1d : 0), 0);
+  const gainRows = rows.filter(r => Number.isFinite(r.market_cap) && Number.isFinite(r.mcap_gain_1d));
+  const netGain1d = gainRows.reduce((sum, r) => sum + r.mcap_gain_1d, 0);
+  const prevCap1d = gainRows.reduce((sum, r) => sum + (r.market_cap - r.mcap_gain_1d), 0);
+  const capFluctuationPct = prevCap1d > 0 ? (netGain1d / prevCap1d) * 100 : NaN;
   const peValues = rows.map(r => r.trailing_pe).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
   const medianPe = peValues.length ? (peValues.length % 2 ? peValues[(peValues.length - 1) / 2] : (peValues[peValues.length / 2 - 1] + peValues[peValues.length / 2]) / 2) : NaN;
   const topValue = topRow ? (
@@ -2198,9 +2191,8 @@ function leadersPage() {
   const kpis = '<section class="gamma-kpis leaders-kpis in" aria-label="Filtered list summary">'
     + '<div class="gamma-kpi"><small>#1 · ' + safe(sortLabel) + '</small><strong>' + (topRow ? safe(topRow.symbol) : '—') + '</strong><small>' + safe(topValue) + '</small></div>'
     + '<div class="gamma-kpi"><small>Showing</small><strong>' + rows.length + ' / ' + base.length + '</strong><small>' + safe(filterLabel) + '</small></div>'
-    + '<div class="gamma-kpi"><small>Combined cap</small><strong>' + compactMoney(totalCap) + '</strong><small>Filtered cohort</small></div>'
-    + '<div class="gamma-kpi"><small>Combined TTM earnings</small><strong class="' + (Number.isFinite(totalEarn) ? tone(totalEarn) : '') + '">' + compactMoney(totalEarn, totalEarn < 0) + '</strong><small>Implied USD (Cap / P/E)</small></div>'
-    + '<div class="gamma-kpi"><small>Net 1D cap change · Median P/E</small><strong class="' + tone(netGain1d) + '">' + compactMoney(netGain1d, true) + '</strong><small>Median P/E ' + peText(medianPe) + '</small></div>'
+    + '<div class="gamma-kpi"><small>1D Cap Fluctuation</small><strong class="' + (gainRows.length ? tone(netGain1d) : '') + '">' + (gainRows.length ? compactMoney(netGain1d, true) : '—') + '</strong><small>' + (Number.isFinite(capFluctuationPct) ? '<span class="' + tone(capFluctuationPct) + '">' + signed(capFluctuationPct) + '</span> across ' + gainRows.length + ' stocks' : 'Visible cohort') + '</small></div>'
+    + '<div class="gamma-kpi"><small>Median P/E</small><strong>' + peText(medianPe) + '</strong><small>' + peValues.length + ' positive P/E</small></div>'
     + '</section>';
 
   const rankBar = '<div class="leaders-rankbar controls" role="group" aria-label="Rank by">'
@@ -2284,11 +2276,6 @@ function bindLeaders() {
     });
   });
   byId('leaders-retry')?.addEventListener('click', () => loadPageData(true));
-  byId('leaders-unique')?.addEventListener('click', () => {
-    leadersSelection.unique = !leadersSelection.unique;
-    render();
-    byId('leaders-unique')?.focus({preventScroll: true});
-  });
   byId('leaders-query')?.addEventListener('input', e => {
     const pos = e.target.selectionStart;
     leadersSelection.query = e.target.value;
@@ -2331,11 +2318,6 @@ function bindLeaders() {
     leadersSelection.filter = btn.dataset.leadersFilter;
     render();
     document.querySelector('[data-leaders-filter="' + leadersSelection.filter + '"]')?.focus({preventScroll: true});
-  }));
-  document.querySelectorAll('[data-leaders-exchange]').forEach(btn => btn.addEventListener('click', () => {
-    leadersSelection.exchange = btn.dataset.leadersExchange;
-    render();
-    document.querySelector('[data-leaders-exchange="' + leadersSelection.exchange + '"]')?.focus({preventScroll: true});
   }));
 }
 
