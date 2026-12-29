@@ -1,5 +1,6 @@
 """Versioned market data published through one atomic pointer."""
 
+import hashlib
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from durable_storage import blob_get, blob_list, blob_put, get_blob_token, write_atomic
+from durable_storage import blob_get, blob_lookup, blob_put, get_blob_token, write_atomic
 
 
 _restore_lock = Lock()
@@ -38,9 +39,18 @@ def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session
     blob_token = get_blob_token()
     if os.environ.get("VERCEL") and not blob_token:
         raise OSError("Durable market storage is not configured")
+    digest = hashlib.sha256()
+    for name, content in sorted(files.items()):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
+    fingerprint = digest.hexdigest()
+    if (previous.get("content_hash") == fingerprint and previous.get("assets") == assets
+            and previous.get("as_of") == session and (not blob_token or previous.get("etag"))
+            and all((publication_dir(runtime, previous["snapshot_id"]) / name).is_file() for name in files)):
+        return previous
     snapshot_id = uuid4().hex
     manifest = {
         "snapshot_id": snapshot_id,
+        "content_hash": fingerprint,
         "as_of": session,
         "published_at": datetime.now(timezone.utc).isoformat(),
         "assets": assets,
@@ -67,16 +77,16 @@ def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session
 
 
 def restore_market(runtime: Path, *, force=False):
-    """Refresh the local snapshot at most once per worker every 15 minutes."""
+    """Refresh the local snapshot at most once per worker every two minutes."""
     if not get_blob_token():
         return
     with _restore_lock:
         now = time.monotonic()
         if not force and now < _restore_checks.get(runtime, 0):
             return
-        _restore_checks[runtime] = now + 900
+        _restore_checks[runtime] = now + 120
         try:
-            pointer = next((row for row in blob_list(_manifest_key) if row.get("pathname") == _manifest_key), None)
+            pointer = blob_lookup(_manifest_key)
             if not pointer:
                 return
             content, etag = blob_get(pointer["url"], with_etag=True) or (b"{}", None)

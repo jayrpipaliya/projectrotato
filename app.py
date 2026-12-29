@@ -44,14 +44,6 @@ if bundled_pub and (not runtime_pub or bundled_pub.get('published_at', '') > run
         shutil.copyfile(ROOT / 'processed_data' / 'market_current.json', runtime / 'market_current.json')
 data_manager.PROCESSED_DIR = str(runtime)
 
-# Restore persisted updates from durable cloud storage (Vercel Blob) on cold start
-try:
-    restored = durable_storage.sync_cloud_to_local(runtime, raw_writable)
-    if restored > 0:
-        print(f"[Half Past Nine] Restored {restored} persistent files from Vercel Blob.")
-except Exception as e:
-    print(f"[Half Past Nine] Cold-start cloud sync note: {e}")
-
 if STAGED:
     from legacy_dashboard import index as legacy
 else:
@@ -65,10 +57,9 @@ app = FastAPI(title="Half Past Nine Preview API")
 async def pin_market_publication(request: Request, call_next):
     if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/") or request.url.path in {"/api/market-clock", "/api/market-cap-leaders"}:
         return await call_next(request)
-    price_history_read = request.url.path.startswith(("/api/ticker/", "/api/preview/history/", "/api/options/", "/api/ratio/", "/api/confluence", "/api/gamma/")) or request.url.path in {"/api/market-data", "/api/mag7-flow", "/api/ratio-rotations", "/api/opportunities"}
-    await run_in_threadpool(restore_market, runtime, force=price_history_read)
+    await run_in_threadpool(restore_market, runtime)
     if request.url.path == "/api/opportunities":
-        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json", force=True)
+        await run_in_threadpool(durable_storage.restore_auxiliary, runtime, "opportunities.json")
     elif gamma_route := re.match(r"^/api/gamma/([A-Za-z0-9.\-]{1,15})(?:/|$)", request.url.path):
         await run_in_threadpool(durable_storage.restore_auxiliary, runtime, f"gamma/{gamma_route[1].upper()}/")
     context = data_manager.market_read_version.set(read_publication(runtime))

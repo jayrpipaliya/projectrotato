@@ -125,14 +125,16 @@ def refresh_opportunities(*, include_payload=False):
         previous_etag = None
         previous_timestamp = 0
         if blob_token:
-            previous_blob = next((row for row in durable_storage.blob_list("opportunities.json")
-                                  if row.get("pathname") == "opportunities.json"), None)
+            previous_blob = durable_storage.blob_lookup("opportunities.json")
             if previous_blob:
-                previous = durable_storage.blob_get(previous_blob["url"], with_etag=True)
-                if not previous or not previous[1]:
+                previous = durable_storage.blob_get(previous_blob["url"], with_etag=True, allow_missing=True)
+                if previous == (b"", None):
+                    previous_blob = None
+                elif not previous or not previous[1]:
                     raise OSError("Could not read the previous opportunities publication")
-                previous_timestamp = json.loads(previous[0]).get("scan_timestamp", 0)
-                previous_etag = previous[1]
+                else:
+                    previous_timestamp = json.loads(previous[0]).get("scan_timestamp", 0)
+                    previous_etag = previous[1]
         started = int(time.time())
         marks = {}
         context = data_manager.market_read_version.set(read_publication(runtime))

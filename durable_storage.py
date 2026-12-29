@@ -41,6 +41,22 @@ def get_blob_token():
     return os.environ.get("BLOB_READ_WRITE_TOKEN")
 
 
+def blob_store_id():
+    match = re.fullmatch(r"vercel_blob_rw_([A-Za-z0-9]+)_.+", get_blob_token() or "")
+    return match.group(1).lower() if match else None
+
+
+def blob_lookup(pathname):
+    """Read fixed private paths directly. Older opaque credentials need discovery."""
+    token = get_blob_token()
+    if not token:
+        return None
+    store = blob_store_id()
+    if store:
+        return {"pathname": pathname, "url": f"https://{store}.private.blob.vercel-storage.com/{pathname}"}
+    return next((row for row in blob_list(pathname) if row.get("pathname") == pathname), None)
+
+
 def blob_list(prefix=""):
     token = get_blob_token()
     if not token:
@@ -87,7 +103,7 @@ def blob_put(pathname, content, content_type="application/octet-stream", *, over
         return None
 
 
-def blob_get(download_url, *, with_etag=False):
+def blob_get(download_url, *, with_etag=False, allow_missing=False):
     token = get_blob_token()
     if not token:
         return None
@@ -97,6 +113,8 @@ def blob_get(download_url, *, with_etag=False):
             content = resp.read()
             return (content, resp.headers.get("ETag")) if with_etag else content
     except Exception as e:
+        if allow_missing and getattr(e, "code", None) == 404:
+            return b"", None
         logger.warning(f"[Storage] Failed to get blob {download_url}: {e}")
         return None
 
@@ -163,8 +181,20 @@ def restore_auxiliary(runtime_dir: Path, prefix: str, *, force=False):
         now = monotonic()
         if not force and now < _restore_checks.get(prefix, 0):
             return
-        _restore_checks[prefix] = now + 900
-    for row in blob_list(prefix):
+        _restore_checks[prefix] = now + (21600 if prefix.startswith("gamma/") else 300)
+    if prefix == "opportunities.json":
+        item = blob_lookup(prefix)
+        rows = [item] if item else []
+    elif re.fullmatch(r"gamma/[A-Z0-9.\-]{1,15}/", prefix) and blob_store_id():
+        from datetime import timedelta
+        from gamma_tracker import get_market_session_date
+        session = datetime.fromisoformat(get_market_session_date()).date()
+        rows = [blob_lookup(f"{prefix}{session - timedelta(days=day)}.json") for day in range(8)]
+    else:
+        rows = blob_list(prefix)
+    for row in rows:
+        if not row:
+            continue
         name = row.get("pathname", "")
         if name != "opportunities.json" and not re.fullmatch(r"gamma/[A-Z0-9.\-]{1,15}/\d{4}-\d{2}-\d{2}\.json", name):
             continue
