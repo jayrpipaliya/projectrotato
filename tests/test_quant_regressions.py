@@ -50,9 +50,27 @@ class ForwardVolatilityTests(unittest.TestCase):
             patch.object(options_engine, "fetch_term_structure", return_value=(pd.DataFrame([front, back]), 100, None)),
             patch.object(options_engine, "analyze_smile_and_skew", return_value=None),
             patch.object(options_engine, "compute_realized_volatilities", return_value={"HV_30_clean": 45, "HV_252": 45}),
-            patch.object(options_engine, "compare_iv_to_realized_volatility", return_value={}),
+            patch.object(options_engine, "volatility_history", return_value=pd.DataFrame({"Date": pd.bdate_range("2025-01-01", periods=300), "Close": [100 + i % 5 for i in range(300)]})),
         ):
             return self.api.api_options("SPY", None, None, None)
+
+    def test_headline_uses_thirty_day_mark_instead_of_front_iv(self):
+        result = self.options_response(DTE=30, ATM_IV=25.0)
+        stats = result["iv_stats"]
+        self.assertEqual(stats["iv_tenor_days"], 30)
+        self.assertEqual(stats["current_iv"], 25.0)
+        self.assertEqual(result["term_chains"][0]["ATM_IV"], 40)
+        prices = pd.Series([100 + i % 5 for i in range(300)])
+        realized = prices.pct_change().rolling(21).std() * 252 ** .5 * 100
+        self.assertEqual(stats["latest_rv_21d"], round(realized.iloc[-1], 2))
+        self.assertEqual(stats["iv_vs_rv_percentile"], round((realized.tail(252) < 25.0).mean() * 100, 1))
+
+    def test_missing_or_inverted_month_never_substitutes_front(self):
+        for days, iv in [(20, 35), (40, 5)]:
+            result = self.options_response(DTE=days, ATM_IV=iv)
+            self.assertIsNone(result["iv_stats"]["current_iv"])
+            self.assertIsNone(result["iv_stats"]["iv_vs_rv_percentile"])
+            self.assertIsNone(result["iv_hv_comparison"]["iv_30d"])
 
     def test_invalid_quotes_and_variance_do_not_rank(self):
         for marks, mid_status, quote_status in (

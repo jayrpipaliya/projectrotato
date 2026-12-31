@@ -320,10 +320,14 @@ def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None, *, df_
             pass
 
     historical_rv = pd.Series(dtype=float)
+    latest_rv = None
     if df is not None and "Close" in df:
         close = pd.to_numeric(df["Close"], errors="coerce")
         returns = close.where(np.isfinite(close) & (close > 0)).pct_change(fill_method=None)
-        historical_rv = (returns.rolling(21).std() * np.sqrt(252) * 100).tail(252).dropna()
+        rolling_rv = returns.rolling(21).std() * np.sqrt(252) * 100
+        if len(rolling_rv) and np.isfinite(rolling_rv.iloc[-1]):
+            latest_rv = round(float(rolling_rv.iloc[-1]), 2)
+        historical_rv = rolling_rv.tail(252).dropna()
 
     valid_iv = current_iv_pct is not None and np.isfinite(current_iv_pct) and current_iv_pct > 0
     current_iv = round(float(current_iv_pct), 1) if valid_iv else None
@@ -350,6 +354,7 @@ def compare_iv_to_realized_volatility(ticker_symbol, current_iv_pct=None, *, df_
         regime, style = "IV near the realized-vol median", "slate"
 
     return {
+        'latest_rv_21d': latest_rv,
         'current_iv': current_iv,
         'iv_vs_rv_percentile': percentile,
         'iv_vs_rv_range_position': range_position,

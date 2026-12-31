@@ -353,7 +353,7 @@ function volBaseline(snapshot) {
   const clean=snapshot?snapshot.clean_hv:r.length>=30?cleanHv(r.slice(-30)):null;
   const annual=snapshot?snapshot.hv_1y:r.length>=252?hv(r.slice(-252)):null;
   const implied=snapshot?snapshot.chains[0]?.ATM_IV:saved?.current_iv;
-  const ivStats=snapshot?snapshot.iv_stats||{}:saved||{};
+  const ivStats=snapshot?.iv_stats?.iv_tenor_days===30?snapshot.iv_stats:{};
   const comparison=snapshot?.iv_hv_comparison||{};
   return {clean,annual,implied,ivStats,spread:comparison.spread_pp,ratio:comparison.ratio,
     iv30:comparison.iv_30d,historyDate:comparison.history_date};
@@ -370,10 +370,21 @@ function ivRegime(n) {
   const [label,tone]=regimes[style]||['IV comparison unavailable','neutral'];
   return {label,tone};
 }
+function frontIvDetails(front) {
+  if(!front) return '<small>Front expiry unavailable</small>';
+  const days=front.Remaining_Days??front.DTE;
+  const minutes=Math.ceil(days*1440);
+  const time=!Number.isFinite(days)?'':days<=0?'Expired':minutes<60?minutes+'m left':
+    minutes<1440?Math.floor(minutes/60)+'h '+minutes%60+'m left':Math.floor(minutes/1440)+'d '+Math.floor(minutes%1440/60)+'h left';
+  const call=front.Call_IV, put=front.Put_IV;
+  const gap=Number.isFinite(call)&&Number.isFinite(put)?Math.abs(call-put):null;
+  const warning=gap!==null&&Math.round(gap*100)>=500?'<small class="amber">Wide IV gap: '+gap.toFixed(2)+' pp</small>':'';
+  return '<small>Expiry '+safe(front.Expiration)+(time?' &middot; '+time:'')+'</small>'
+    +'<small>Call '+pct(call)+' &middot; Put '+pct(put)+'</small>'+warning;
+}
 function volKpis(snapshot, baseline) {
   const {clean,implied,ivStats,spread,ratio,iv30,historyDate}=baseline;
   const percentile=ivStats.iv_vs_rv_percentile??ivStats.iv_percentile;
-  const position=ivStats.iv_vs_rv_range_position??ivStats.iv_rank;
   const regime=ivRegime(percentile);
   const low=ivStats.rv_lookback_low??ivStats.iv_52w_low, high=ivStats.rv_lookback_high??ivStats.iv_52w_high;
   const range=Number.isFinite(low)&&Number.isFinite(high)?'Historical RV range '+pct(low)+' – '+pct(high):'';
@@ -383,9 +394,10 @@ function volKpis(snapshot, baseline) {
   const tile=(label,value,detail,tone='neutral')=>'<div class="gamma-kpi vol-kpi" data-regime="'+tone+'"><small>'+label+'</small><div class="vol-kpi-value">'+value+'</div><div class="vol-kpi-details">'+detail+'</div></div>';
   const tiles=[
     tile('Spot price','<strong>'+money(snapshot?.spot_price??priceRows().at(-1)[4])+'</strong>','<small>'+state.symbol+' · '+(snapshot?'Options response':'Saved close')+'</small>'),
-    tile(snapshot?'Front IV vs. 21-session RV':'Saved IV vs. 21-session RV','<strong class="vol-regime-text">'+pct(percentile)+'</strong><small>Position in RV range '+(Number.isFinite(position)?position.toFixed(0)+' / 100':'—')+'</small>',
-      '<span class="vol-regime-pill">'+safe(regime.label)+'</span><small>21-session realized vol'+sample+'</small>'+(range?'<small>'+range+'</small>':''),regime.tone),
-    tile(snapshot?'Front ATM IV':'Saved implied volatility','<strong>'+pct(implied)+'</strong>','<small>'+(snapshot?'Expiry '+snapshot.chains[0].Expiration:latest()?.date||'No IV snapshot')+'</small>'),
+    tile('30D IV vs. 21-session RV','<strong class="vol-regime-text">'+(Number.isFinite(percentile)?pct(percentile):'Unavailable')+'</strong><small>Percentile vs. historical RV</small>',
+      '<span class="vol-regime-pill">'+safe(regime.label)+'</span><small>30D IV '+pct(iv30)+' &middot; 21-session RV '+pct(ivStats.latest_rv_21d)+'</small>'
+      +'<small>RV history'+sample+'</small>'+(range?'<small>'+range+'</small>':''),regime.tone),
+    tile(snapshot?'Front ATM IV':'Saved implied volatility','<strong>'+pct(implied)+'</strong>',snapshot?frontIvDetails(snapshot.chains[0]):'<small>'+safe(latest()?.date||'No IV snapshot')+'</small>'),
     tile('30D IV − 30-session clean HV','<strong>'+signed(spread,' pp')+'</strong><small>30 calendar days IV '+pct(iv30)+'</small>',
       '<small>Trailing clean HV '+pct(clean)+(historyDate?' through '+safe(historyDate):'')+'</small><small>30D IV / clean HV '+formatFactor(ratio)+'</small>'),
     tile('Term structure regime','<strong class="vol-regime-text vol-term-value">'+safe(term?.name||'—')+'</strong>',
@@ -1569,13 +1581,14 @@ function gammaStats(g) {
     +stat('Call wall',money(g.call_wall),'up')+stat('Zero gamma',money(reportedZeroGamma(g)),'amber')+stat('Put wall',money(g.put_wall),'down')+stat('Snapshot',safe(g.date))+stat('Source',safe(gammaSourceLabel(g))) : '<p>No saved gamma snapshot for '+state.symbol+'.</p>');
 }
 function volStats(expanded,snapshot) {
-  const rows=priceRows(), r=returns(rows), g=latest(), h30=snapshot?.hvs?.HV_30??hv(r.slice(-30));
-  const comparable=Boolean(snapshot||g?.date===rows.at(-1)[0]), iv=snapshot?.chains[0]?.ATM_IV??g?.current_iv;
+  const rows=priceRows(), r=returns(rows), h30=snapshot?.hvs?.HV_30??hv(r.slice(-30));
+  const iv=snapshot?.iv_hv_comparison?.iv_30d;
+  const comparable=Number.isFinite(iv)&&Number.isFinite(h30);
   const park=snapshot?.hvs?.Parkinson_30??Math.sqrt(rows.slice(-30).reduce((s,row)=>s+Math.log(row[2]/row[3])**2,0)/30*252/(4*Math.log(2)))*100;
-  const ivStats=snapshot?.iv_stats??g;
-  const position=ivStats?.iv_vs_rv_range_position??ivStats?.iv_rank;
-  const label=snapshot?'Front ATM IV · '+optionFetchTime(snapshot.freshness?.fetched_at):'Saved implied volatility'+(g?' · '+g.date:' unavailable');
-  return card('Volatility','Implied vs. realized','<div class="big amber">'+pct(iv)+'</div><p>'+safe(label)+'</p>'+stat('30D realized',pct(h30))+stat('IV − 30D HV',comparable?signed(iv-h30,' pp'):'—','amber')+(expanded?stat('Position in historical RV range',Number.isFinite(position)?position.toFixed(0)+' / 100':'—')+stat('IV vs. historical RV percentile',pct(ivStats?.iv_vs_rv_percentile??ivStats?.iv_percentile))+stat('30D clean HV',pct(snapshot?.clean_hv??cleanHv(r.slice(-30))))+stat('30D Parkinson HV',pct(park))+'<details><summary>Volatility methodology</summary><p>The percentile compares IV with up to 252 observations of 21-session realized volatility. Realized volatility uses the sample standard deviation of close-to-close returns, annualized over 252 sessions. Clean HV clips returns at three robust standard deviations around the median. Parkinson HV uses daily high–low ranges.</p></details>':'<a class="jump" href="#volatility">Open volatility lab →</a>'));
+  const ivStats=snapshot?.iv_stats?.iv_tenor_days===30?snapshot.iv_stats:{};
+  const position=ivStats.iv_vs_rv_range_position;
+  const label=Number.isFinite(iv)?'30D ATM IV \u00b7 '+optionFetchTime(snapshot.freshness?.fetched_at):'30D ATM IV unavailable';
+  return card('Volatility','Implied vs. realized','<div class="big amber">'+pct(iv)+'</div><p>'+safe(label)+'</p>'+stat('30D realized',pct(h30))+stat('IV − 30D HV',comparable?signed(iv-h30,' pp'):'—','amber')+(expanded?stat('Position in historical RV range',Number.isFinite(position)?position.toFixed(0)+' / 100':'—')+stat('30D IV vs. historical RV percentile',pct(ivStats?.iv_vs_rv_percentile??ivStats?.iv_percentile))+stat('30D clean HV',pct(snapshot?.clean_hv??cleanHv(r.slice(-30))))+stat('30D Parkinson HV',pct(park))+'<details><summary>Volatility methodology</summary><p>The percentile shows how often 21-session realized volatility was below the current 30-calendar-day implied volatility over up to 252 observations. The front expiry is separate. A call and put IV gap of at least 5 percentage points is flagged. Realized volatility uses the sample standard deviation of close-to-close returns, annualized over 252 sessions. Clean HV clips returns at three robust standard deviations around the median. Parkinson HV uses daily high–low ranges.</p></details>':'<a class="jump" href="#volatility">Open volatility lab →</a>'));
 }
 function priceStats() {
   const rows=priceRows(), a=rows.at(-1), ch=daily(rows), spot=a[4];

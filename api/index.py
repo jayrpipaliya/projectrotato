@@ -599,7 +599,6 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             return {"error": f"Live options data not available for {t_up}"}
             
         front_atm_iv = float(term_df['ATM_IV'].iloc[0])
-        iv_stats = compare_iv_to_realized_volatility(t_up, current_iv_pct=front_atm_iv, df_history=df_hist)
         
         # Enrich term_df with Term Slopes vs Front and vs Prev
         valid_exps = [str(e) for e in term_df['Expiration'].tolist()]
@@ -818,6 +817,10 @@ def api_options(ticker: str, direction: str = Query(None), side: str = Query(Non
             close = pd.to_numeric(df_hist["Close"], errors="coerce").iloc[-1]
             if pd.notna(close) and math.isfinite(close) and close > 0:
                 history_date = pd.Timestamp(df_hist["Date"].iloc[-1]).date().isoformat()
+        # Keep front-expiry IV for the term structure. Only a validated 30-day
+        # mark is comparable to a roughly one-month realized-volatility window.
+        iv_stats = compare_iv_to_realized_volatility(t_up, current_iv_pct=iv30, df_history=df_hist)
+        iv_stats.update(iv_tenor_days=30, current_iv=iv30)
         comparison = _iv_hv_comparison(iv30, clean_hv, history_date)
         history = price_history_rows(df_hist)
         return clean_json({
