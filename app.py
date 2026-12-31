@@ -131,9 +131,13 @@ def relative_trading(left: str, right: str):
     """Return two daily close histories from the pinned market publication, or Yahoo for new symbols."""
     import pandas as pd
 
-    tickers = [left.strip().upper(), right.strip().upper()]
+    aliases = {"BRK.B": "BRK-B", "BRK.A": "BRK-A", "BF.B": "BF-B", "BF.A": "BF-A"}
+    symbols = [value.strip().upper() for value in (left, right)]
+    tickers = [aliases.get(symbol, symbol) for symbol in symbols]
     if any(not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", ticker) for ticker in tickers):
         return JSONResponse({"error": "Enter valid stock or ETF symbols."}, status_code=400)
+    completed = pd.Timestamp(data_manager.last_completed_session()).tz_localize(None).normalize()
+    assets = data_manager.current_publication().get("assets", {})
     histories = {}
     for ticker in dict.fromkeys(tickers):
         frame = load_ticker_data(ticker)
@@ -152,13 +156,23 @@ def relative_trading(left: str, right: str):
         frame = frame[["Date", "Close"]].copy()
         frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce")
         frame["Close"] = pd.to_numeric(frame["Close"], errors="coerce")
+        frame["Date"] = frame["Date"].dt.tz_localize(None).dt.normalize()
+        frame = frame.loc[frame["Date"] <= completed]
+        # A stored intraday bar stays incomplete even when the clock advances.
+        asset = assets.get(ticker, {})
+        if source == "Market desk history" and asset.get("intraday") and asset.get("as_of"):
+            frame = frame.loc[frame["Date"] != pd.Timestamp(asset["as_of"]).tz_localize(None).normalize()]
         frame = frame.dropna().sort_values("Date").drop_duplicates("Date", keep="last")
         rows = [[date.strftime("%Y-%m-%d"), float(close)] for date, close in frame.itertuples(index=False, name=None)
                 if math.isfinite(float(close)) and close > 0]
         if len(rows) < 2:
             return JSONResponse({"error": f"Insufficient daily history for {ticker}."}, status_code=404)
         histories[ticker] = {"rows": rows[-760:], "source": source}
-    return JSONResponse({"left": tickers[0], "right": tickers[1], "histories": histories},
+    start = max(history["rows"][0][0] for history in histories.values())
+    sessions = data_manager.equity_calendar().sessions_in_range(start, completed)
+    return JSONResponse({"left": tickers[0], "right": tickers[1], "histories": histories,
+                         "sessions": sessions.strftime("%Y-%m-%d").tolist(),
+                         "completed": completed.date().isoformat()},
                         headers={"Cache-Control": "no-store"})
 
 

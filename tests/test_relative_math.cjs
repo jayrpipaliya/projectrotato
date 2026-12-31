@@ -34,3 +34,36 @@ test('flat legs and empty samples do not produce infinite metrics',()=>{
   const r=calculate(same,same,21,2);assert.ok(Number.isNaN(r.latest.z));assert.ok(Number.isNaN(r.overall.correlation));assert.ok(Number.isNaN(r.overall.beta));
   assert.equal(calculate([],same).matched,0);assert.ok(Number.isNaN(moments([]).correlation));
 });
+
+test('short history reports the number and dates of actual returns',()=>{
+  const {left,right}=histories(21);
+  const r=calculate(left,right,252,20);
+  assert.equal(r.overall.count,20);
+  assert.equal(r.returnStart,left[0][0]);
+  assert.equal(r.returnEnd,left[20][0]);
+});
+test('gaps on one or both legs interrupt rolling statistics and bands',()=>{
+  const {left,right}=histories(80);
+  const calendar=left.map(row=>row[0]);
+  for(const leg of [right,right.filter((_,i)=>i!==70)]){
+    const r=calculate(left.filter((_,i)=>i!==70),leg,21,10,calendar);
+    assert.equal(r.gaps,1);
+    assert.equal(r.overall.count,19);
+    assert.equal(r.rows.find(row=>row.date===calendar[71]).leftReturn,undefined);
+    assert.ok(Number.isNaN(r.latest.corr10));
+    assert.equal(r.latest.mean,undefined);
+    assert.equal(r.rows[0].date,calendar[59]);
+  }
+});
+test('a weekend or holiday does not interrupt consecutive exchange sessions',()=>{
+  const sessions=['2026-12-24','2026-12-28','2026-12-29'];
+  const rows=sessions.map((d,i)=>[d,100+i]);
+  const r=calculate(rows,rows,21,2,sessions);
+  assert.equal(r.gaps,0);
+  assert.equal(r.overall.count,2);
+});
+test('share-class aliases preserve other tickers',()=>{
+  const {normalizeSymbol}=require('../public/relative-math.js');
+  for(const name of ['BRK.B','brk-b',' brk.b ']) assert.equal(normalizeSymbol(name),'BRK-B');
+  assert.equal(normalizeSymbol('VOD.L'),'VOD.L');
+});

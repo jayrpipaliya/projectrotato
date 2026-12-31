@@ -1864,6 +1864,7 @@ function chartPaths(rows, series, x, y) {
   return series.map(({key,color,dash,width})=>{
     let path='', open=false;
     rows.forEach((r,i)=>{
+      if(r.skipped) open=false;
       if(!Number.isFinite(r[key])){open=false;return;}
       path+=(open?'L':'M')+x(i).toFixed(2)+','+y(r[key]).toFixed(2);
       open=true;
@@ -2054,7 +2055,7 @@ function relativeData() {
   const {left,right}=relativeSelection, remote=relativeHistories.get(relativeKey());
   const saved=t=>(data.prices[t]||[]).map(row=>[row[0],row[4]]);
   const a=remote?.histories[left]?.rows||saved(left), b=remote?.histories[right]?.rows||saved(right);
-  const result=relativeMath.calculate(a,b,relativeSelection.range,relativeSelection.bandWindow);
+  const result=relativeMath.calculate(a,b,relativeSelection.range,relativeSelection.bandWindow,remote?.sessions);
   return {result,remote,a,b};
 }
 function relativePage() {
@@ -2066,7 +2067,7 @@ function relativePage() {
   const leg=(ticker,draft,side,history)=>{
     const last=latest?.[side], ownDate=history.at(-1)?.[0];
     const name=names[ticker]||ticker;
-    const prev=rows.at(-2)?.[side];
+    const prev=latest?.skipped?undefined:rows.at(-2)?.[side];
     const change=Number.isFinite(last)&&prev?signed((last/prev-1)*100):'&mdash;';
     return '<section class="relative-leg"><label for="relative-'+side+'">'+(side==='left'?'Numerator / left leg':'Denominator / right leg')+'</label>'
       +'<input id="relative-'+side+'" name="'+side+'" list="relative-symbols" value="'+safe(draft)+'" placeholder="Type ticker" maxlength="15" autocomplete="off" spellcheck="false" required>'
@@ -2074,20 +2075,33 @@ function relativePage() {
       +'<span class="'+(Number.isFinite(last)&&prev?tone(last/prev-1):'muted')+'">'+change+' <small>last matched return</small></span>'
       +'<small class="muted">'+(ownDate?'History through '+safe(ownDate):'No history loaded')+'</small></section>';
   };
-  const rowsOfStats=relativeMath.windows.map(n=>[n+'D rolling',latest?.rolling[n]]).concat([[range+'D period',overall]]);
+  const periodLabel=overall.count+(overall.count===1?' return':' returns');
+  const rowsOfStats=relativeMath.windows.map(n=>[n+'D rolling',latest?.rolling[n]]).concat([[periodLabel,overall]]);
+  const periodDates=result.returnStart?safe(result.returnStart)+' to '+safe(result.returnEnd):'No consecutive session returns';
+  const warnings=[];
+  if(result.gaps) warnings.push(result.gaps+' missing session'+(result.gaps===1?'':'s')+'. Returns across gaps are excluded.');
+  if(latest&&remote?.completed&&latest.date<remote.completed) warnings.push('Last shared close '+safe(latest.date)+'. Expected '+safe(remote.completed)+'.');
+  if(latest&&!remote) warnings.push('Saved history. Session completeness is unverified.');
   const stats='<div class="relative-metrics"><div class="relative-stat-title">Return relationship <small>'+safe(left)+' on '+safe(right)+'</small></div><table class="relative-stat-table"><thead><tr><th>Window</th><th>Correlation</th><th>Beta</th></tr></thead><tbody>'
-    +rowsOfStats.map(([label,m],i)=>'<tr class="'+(i===3?'relative-full-period':'')+'"><th scope="row">'+label+'</th><td title="'+(m?.count||0)+' matching returns">'+relativeFmt(m?.correlation)+'</td><td>'+relativeFmt(m?.beta)+'</td></tr>').join('')+'</tbody></table></div>';
+    +rowsOfStats.map(([label,m],i)=>'<tr class="'+(i===3?'relative-full-period':'')+'"><th scope="row">'+label+'</th><td title="'+(m?.count||0)+' matching returns">'+relativeFmt(m?.correlation)+'</td><td>'+relativeFmt(m?.beta)+'</td></tr>').join('')+'</tbody></table><small class="muted">'+periodDates+'</small></div>';
   const form='<section class="card relative-calc in"><div class="relative-toolbar"><span class="muted" role="status">'+safe(error?error+(latest?' Showing previous available history.':''):remote?'Market data loaded':latest?'Saved snapshot':'Loading daily history...')+'</span></div>'
+    +(warnings.length?'<p class="relative-method muted" role="status">'+warnings.join(' ')+'</p>':'')
     +'<form id="relative-form"><datalist id="relative-symbols">'+options+'</datalist><div class="relative-pair-grid">'+leg(left,draftLeft,'left',a)+stats+leg(right,draftRight,'right',b)+'</div>'
     +'<div class="relative-actions controls"><button id="relative-compare" type="submit" class="relative-primary">Compare pair</button><button id="relative-swap" type="button">&#8646; Swap legs</button><button id="relative-refresh" type="button">Reload data</button></div><p class="relative-validation muted" id="relative-validation" role="status"></p></form></section>';
   if(!rows.length) return head+form+card('Price ratio',safe(pair),' <p class="relative-empty">No overlapping daily close history. Choose two symbols with matching market sessions.</p>','','in');
   const ratioSeries=[{key:'ratio',label:safe(pair),color:'var(--text)',width:2.3},{key:'mean',label:bandWindow+'D mean',color:'var(--amber)',width:1.6},{key:'upper1',label:'+1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'lower1',label:'-1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'upper2',label:'+2&sigma;',color:'var(--red)',dash:'5 4'},{key:'lower2',label:'-2&sigma;',color:'var(--green)',dash:'5 4'}];
   const x=i=>L+(R-L)*i/Math.max(1,rows.length-1), {y,ticks}=scale(rows.flatMap(r=>ratioSeries.map(s=>r[s.key])).filter(Number.isFinite));
   const bandArea=(upper,lower,fill,opacity)=>{
-    const points=rows.map((r,i)=>({r,i})).filter(({r})=>Number.isFinite(r[upper])&&Number.isFinite(r[lower]));
-    if(points.length<2) return '';
-    const path=points.map(({r,i},j)=>(j?'L':'M')+x(i).toFixed(2)+','+y(r[upper]).toFixed(2)).join('')+points.reverse().map(({r,i})=>'L'+x(i).toFixed(2)+','+y(r[lower]).toFixed(2)).join('')+'Z';
-    return '<path d="'+path+'" fill="'+fill+'" opacity="'+opacity+'"/>';
+    const segments=[];
+    rows.forEach((r,i)=>{
+      if(!Number.isFinite(r[upper])||!Number.isFinite(r[lower])) return;
+      if(!segments.length||segments.at(-1).at(-1).i!==i-1||r.skipped) segments.push([]);
+      segments.at(-1).push({r,i});
+    });
+    return segments.filter(points=>points.length>=2).map(points=>{
+      const path=points.map(({r,i},j)=>(j?'L':'M')+x(i).toFixed(2)+','+y(r[upper]).toFixed(2)).join('')+points.reverse().map(({r,i})=>'L'+x(i).toFixed(2)+','+y(r[lower]).toFixed(2)).join('')+'Z';
+      return '<path d="'+path+'" fill="'+fill+'" opacity="'+opacity+'"/>';
+    }).join('');
   };
   const fmt=v=>relativeFmt(v,4);
   hoverSeries={size:rows.length,x,y:i=>y(rows[i].ratio),text:i=>{
@@ -2102,16 +2116,16 @@ function relativePage() {
   const trend=(metric,title,colors)=>{
     const series=relativeMath.windows.map((n,i)=>({key:metric+n,label:n+'D',color:colors[i],width:i===1?2:1.2}));
     const values=rows.flatMap(r=>series.map(s=>r[s.key])).filter(Number.isFinite);
-    if(!values.length) return card('Rolling relationship',title,'<p class="relative-empty">Not enough overlapping returns for rolling statistics.</p>','','in');
+    if(!values.length) return card('Rolling relationship',title,'<p class="relative-empty">Requires consecutive returns and a varying benchmark. Correlation also needs variation in both legs.</p>','','in');
     const domain=metric==='corr'?{y:v=>B-(v+1)/2*(B-T),ticks:[1,.5,0,-.5,-1]}:scale([...values,0,1]);
     return card('Rolling relationship',title,plotFrame(title+' over time',grid(domain.y,domain.ticks,v=>v.toFixed(2)),chartPaths(rows,series,x,domain.y),axis(rows,x,r=>shortYear(r.date)))+'<div class="chart-note">'+chartKey(series)+'</div>','','relative-trend-card in');
   };
   const source=remote?[...new Set([remote.histories[left].source,remote.histories[right].source])].join(' / '):'Saved dashboard snapshot';
-  const note='<p class="relative-method muted">'+safe(source)+' &middot; Statistics use simple returns between consecutive matched closes, not price levels. Correlation measures direction and beta measures '+safe(left)+' sensitivity to '+safe(right)+' (covariance / benchmark variance). The period row uses up to '+range+' matched returns ('+overall.count+' available); rolling windows require the full number of observations. Bands use the '+bandWindow+'-session simple mean and sample standard deviation. Undefined statistics are shown as a dash.</p>';
+  const note='<p class="relative-method muted">'+safe(source)+' &middot; Statistics use simple returns between consecutive trading sessions with both closes available. Correlation measures direction and beta measures '+safe(left)+' sensitivity to '+safe(right)+' (covariance / benchmark variance). The period row uses up to '+range+' daily returns. Rolling statistics and bands restart after a missing session. Bands use the '+bandWindow+'-session simple mean and sample standard deviation. Undefined statistics are shown as a dash.</p>';
   return head+form+chart+'<div class="relative-trends">'+trend('corr','Rolling correlation',['#7cd0d9','var(--amber)','var(--iv)'])+trend('beta','Rolling beta',['#7cd0d9','var(--amber)','var(--iv)'])+'</div>'+note;
 }
 function applyRelativePair(left,right) {
-  left=left.trim().toUpperCase(); right=right.trim().toUpperCase();
+  left=relativeMath.normalizeSymbol(left); right=relativeMath.normalizeSymbol(right);
   if(![left,right].every(t=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t))) {
     byId('relative-validation').textContent='Enter valid stock or ETF symbols.'; return;
   }
