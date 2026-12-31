@@ -659,6 +659,10 @@ dialog,.tooltip{background:var(--control)}
 .relative-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .relative-trend-card{min-width:0}
 .relative-trend-card .draw{width:100%;height:auto}
+.relative-icon svg{display:block;margin:auto}
+.relative-definitions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px 24px;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--edge)}
+.relative-definitions dt{font:600 12px var(--mono);color:var(--text)}
+.relative-definitions dd{margin:4px 0 0;font-size:13px;line-height:1.5;color:var(--muted)}
 .relative-method,.relative-empty{font:11px/1.6 var(--mono);color:var(--muted);margin:12px 0 0}
 @media(max-width:850px){.relative-pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.relative-metrics{grid-column:1/-1;grid-row:2}.relative-trends{grid-template-columns:1fr}}
 @media(max-width:520px){.relative-leg,.relative-metrics{padding:10px}.relative-ratio-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.relative-leg-price{font-size:20px}.relative-stat-table th,.relative-stat-table td{padding:8px 3px}.relative-toolbar{gap:8px}}
