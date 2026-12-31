@@ -2093,20 +2093,13 @@ function relativePage() {
     +'<form id="relative-form"><datalist id="relative-symbols">'+options+'</datalist><div class="relative-pair-grid">'+leg(left,draftLeft,'left',a)+stats+leg(right,draftRight,'right',b)+'</div>'+definitions
     +'<div class="relative-actions controls"><button id="relative-compare" type="submit" class="relative-primary">Compare pair</button><button id="relative-swap" type="button">&#8646; Swap legs</button><button id="relative-refresh" type="button">Reload data</button></div><p class="relative-validation muted" id="relative-validation" role="status"></p></form></section>';
   if(!rows.length) return head+form+card('Price ratio',safe(pair),' <p class="relative-empty">No overlapping daily close history. Choose two symbols with matching market sessions.</p>','','in');
-  const ratioSeries=[{key:'ratio',label:safe(pair),color:'var(--text)',width:2.3},{key:'mean',label:bandWindow+'D mean',color:'var(--amber)',width:1.6},{key:'upper1',label:'+1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'lower1',label:'-1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'upper2',label:'+2&sigma;',color:'var(--red)',dash:'5 4'},{key:'lower2',label:'-2&sigma;',color:'var(--green)',dash:'5 4'}];
+  const ratioSeries=[
+    {key:'ratio',label:safe(pair),color:'var(--text)',width:2.3},
+    {key:'mean',label:bandWindow+'D mean',color:'var(--amber)',width:1.6},
+    {key:'upper2',label:'+2&sigma;',color:'var(--red)',width:1.6},
+    {key:'lower2',label:'-2&sigma;',color:'var(--green)',width:1.6}
+  ];
   const x=i=>L+(R-L)*i/Math.max(1,rows.length-1), {y,ticks}=scale(rows.flatMap(r=>ratioSeries.map(s=>r[s.key])).filter(Number.isFinite));
-  const bandArea=(upper,lower,fill,opacity)=>{
-    const segments=[];
-    rows.forEach((r,i)=>{
-      if(!Number.isFinite(r[upper])||!Number.isFinite(r[lower])) return;
-      if(!segments.length||segments.at(-1).at(-1).i!==i-1||r.skipped) segments.push([]);
-      segments.at(-1).push({r,i});
-    });
-    return segments.filter(points=>points.length>=2).map(points=>{
-      const path=points.map(({r,i},j)=>(j?'L':'M')+x(i).toFixed(2)+','+y(r[upper]).toFixed(2)).join('')+points.reverse().map(({r,i})=>'L'+x(i).toFixed(2)+','+y(r[lower]).toFixed(2)).join('')+'Z';
-      return '<path d="'+path+'" fill="'+fill+'" opacity="'+opacity+'"/>';
-    }).join('');
-  };
   const fmt=v=>relativeFmt(v,4);
   hoverSeries={size:rows.length,x,y:i=>y(rows[i].ratio),text:i=>{
     const r=rows[i]; return safe(r.date)+' &middot; '+safe(pair)+' '+fmt(r.ratio)+'<br>Mean '+fmt(r.mean)+' &middot; Z '+relativeFmt(r.z)+'<br>-2&sigma; '+fmt(r.lower2)+' &middot; +2&sigma; '+fmt(r.upper2)+'<br>20D corr '+relativeFmt(r.corr20)+' &middot; beta '+relativeFmt(r.beta20);
@@ -2115,7 +2108,7 @@ function relativePage() {
   const kpis='<div class="relative-ratio-kpis">'+kpi('Current ratio',fmt(latest.ratio),safe(pair))+kpi('Rolling mean',fmt(latest.mean),bandWindow+' sessions')+kpi('Standard deviation',fmt(latest.sd),'Sample &sigma;')+kpi('Z-score',relativeFmt(latest.z),'Distance from mean')+'</div>';
   const ranges=[[21,'1M'],[63,'3M'],[126,'6M'],[252,'1Y'],[500,'2Y']].map(([n,label])=>'<button type="button" data-relative-range="'+n+'" aria-pressed="'+(range===n)+'">'+label+'</button>').join('');
   const bandPicker='<label>Bands <select id="relative-band">'+[10,20,50,60,120].map(n=>'<option value="'+n+'" '+(bandWindow===n?'selected':'')+'>'+n+'D</option>').join('')+'</select></label>';
-  const chart=card('Daily close ratio',safe(pair)+' spread',kpis+plotFrame('Price ratio and standard-deviation bands. Use arrow keys to inspect sessions.',grid(y,ticks,fmt),bandArea('upper2','lower2','var(--iv)',.07)+bandArea('upper1','lower1','var(--iv)',.13)+chartPaths(rows,ratioSeries,x,y),axis(rows,x,r=>shortYear(r.date)),true)
+  const chart=card('Daily close ratio',safe(pair)+' spread',kpis+plotFrame('Price ratio, rolling mean and two-standard-deviation lines. Use arrow keys to inspect sessions.',grid(y,ticks,fmt),chartPaths(rows,ratioSeries,x,y),axis(rows,x,r=>shortYear(r.date)),true)
     +'<div class="chart-note"><span>'+rows.length+' matched sessions &middot; '+safe(result.first)+' to '+safe(result.last)+'</span>'+chartKey(ratioSeries)+'</div>',ranges+bandPicker,'relative-ratio-card in');
   const trend=(metric,title,colors)=>{
     const choices=relativeMath.windows.map((n,i)=>({key:metric+n,label:n+'D',color:colors[i],width:i===1?2:1.2}));
