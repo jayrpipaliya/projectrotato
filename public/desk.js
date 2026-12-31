@@ -2048,6 +2048,50 @@ function ratioPage() {
 }
 
 const hiddenRelativeWindows=new Set();
+// Searchable pair ideas are independent of the saved price universe.
+const relativeNames={
+  ADI:'Analog Devices',AMAT:'Applied Materials',ASML:'ASML',KLAC:'KLA',LRCX:'Lam Research',
+  MRVL:'Marvell Technology',NXPI:'NXP Semiconductors',ON:'ON Semiconductor',TXN:'Texas Instruments',
+  MCHP:'Microchip Technology',WDC:'Western Digital',SNDK:'SanDisk',STX:'Seagate Technology',
+  ALAB:'Astera Labs',CRDO:'Credo Technology',DELL:'Dell Technologies',HPE:'Hewlett Packard Enterprise',
+  ANET:'Arista Networks',CSCO:'Cisco Systems',IBM:'IBM',SMCI:'Super Micro Computer',
+  ADBE:'Adobe',NOW:'ServiceNow',PANW:'Palo Alto Networks',CRWD:'CrowdStrike',NET:'Cloudflare',
+  DDOG:'Datadog',APP:'AppLovin',SHOP:'Shopify',UBER:'Uber',ABNB:'Airbnb',TEAM:'Atlassian',
+  INTC:'Intel',GOOG:'Alphabet Class C','BRK-B':'Berkshire Hathaway Class B','BRK-A':'Berkshire Hathaway Class A',
+  AXP:'American Express',V:'Visa',MA:'Mastercard',C:'Citigroup',WFC:'Wells Fargo',MS:'Morgan Stanley',
+  BLK:'BlackRock',SCHW:'Charles Schwab',BX:'Blackstone',KKR:'KKR',CME:'CME Group',
+  COST:'Costco',WMT:'Walmart',TGT:'Target',LOW:'Lowes',HD:'Home Depot',MCD:'McDonalds',
+  SBUX:'Starbucks',NKE:'Nike',KO:'Coca-Cola',PEP:'PepsiCo',PM:'Philip Morris International',
+  T:'AT&T',VZ:'Verizon',TMUS:'T-Mobile',CMCSA:'Comcast',UBS:'UBS Group',
+  PFE:'Pfizer',JNJ:'Johnson & Johnson',MRK:'Merck',ABBV:'AbbVie',AMGN:'Amgen',GILD:'Gilead Sciences',
+  ISRG:'Intuitive Surgical',NVO:'Novo Nordisk',VRTX:'Vertex Pharmaceuticals',UNH:'UnitedHealth Group',
+  GE:'GE Aerospace',GEV:'GE Vernova',VST:'Vistra',CEG:'Constellation Energy',NEE:'NextEra Energy',
+  ETN:'Eaton',LMT:'Lockheed Martin',RTX:'RTX',DE:'Deere',UPS:'UPS',FDX:'FedEx',COP:'ConocoPhillips',
+  FCX:'Freeport-McMoRan',NEM:'Newmont',BABA:'Alibaba',PDD:'PDD Holdings',JD:'JD.com',
+  SOXX:'Semiconductor ETF',SOXL:'3x Semiconductor Bull ETF',SOXS:'3x Semiconductor Bear ETF',
+  QQQM:'Nasdaq 100 ETF',TQQQ:'3x Nasdaq 100 Bull ETF',SQQQ:'3x Nasdaq 100 Bear ETF',
+  VOO:'Vanguard S&P 500 ETF',VTI:'Total US Stock Market ETF',VEA:'Developed Markets ETF',
+  VXUS:'Total International Stock ETF',VUG:'Growth ETF',VTV:'Value ETF',SCHD:'US Dividend Equity ETF',
+  IWF:'Russell 1000 Growth ETF',IWD:'Russell 1000 Value ETF',IWB:'Russell 1000 ETF',
+  MDY:'S&P MidCap 400 ETF',IJR:'S&P SmallCap 600 ETF',IWM:'Russell 2000 ETF',
+  KRE:'Regional Banking ETF',XRT:'Retail ETF',XME:'Metals and Mining ETF',XOP:'Oil and Gas Exploration ETF',
+  ITA:'Aerospace and Defense ETF',IGV:'Software ETF',KWEB:'China Internet ETF',ARKK:'ARK Innovation ETF',
+  EEM:'Emerging Markets ETF',EFA:'EAFE ETF',EWJ:'Japan ETF',EWZ:'Brazil ETF',INDA:'India ETF',
+  AGG:'US Aggregate Bond ETF',BND:'Total Bond Market ETF',LQD:'Investment Grade Corporate Bond ETF',
+  SHY:'1-3 Year Treasury ETF',IEI:'3-7 Year Treasury ETF',IEF:'7-10 Year Treasury ETF',TIP:'Inflation-Protected Treasury ETF',
+  SGOV:'0-3 Month Treasury ETF',BIL:'1-3 Month Treasury Bill ETF',UUP:'US Dollar Bullish Fund',
+  ...names
+};
+function relativeMatches(query){
+  const q=query.trim().toUpperCase();
+  const catalog=new Map(Object.entries(relativeNames));
+  for(const symbol of explorerSymbols) if(!catalog.has(symbol)) catalog.set(symbol,'');
+  for(const row of remoteLeaders?.leaders||[]) if(!catalog.has(row.symbol)) catalog.set(row.symbol,row.name);
+  for(const symbol of [relativeSelection.left,relativeSelection.right]) if(!catalog.has(symbol)) catalog.set(symbol,'');
+  const rank=t=>t===q?0:t.startsWith(q)?1:2;
+  return [...catalog].filter(([t,name])=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t)&&(t.includes(q)||(name||'').toUpperCase().includes(q)))
+    .sort(([a],[b])=>rank(a)-rank(b)||a.localeCompare(b));
+}
 const relativeSelection={left:'SMH',right:'QQQ',draftLeft:'SMH',draftRight:'QQQ',range:252,bandWindow:20};
 const relativeHistories=new Map(), relativeErrors=new Map();
 const relativeKey=()=>relativeSelection.left+'/'+relativeSelection.right;
@@ -2064,14 +2108,14 @@ function relativePage() {
   const {result,remote,a,b}=relativeData(), {rows,latest,overall}=result;
   const error=relativeErrors.get(pair)||'';
   const head=hero('Relative value','Relative Trading','Compare two assets, measure their return relationship, and track the price ratio.',latest?.date,true,'LAST MATCHED SESSION');
-  const options=[...new Set([...explorerSymbols,left,right])].filter(t=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t)).sort().map(t=>'<option value="'+safe(t)+'">'+safe(names[t]||t)+'</option>').join('');
   const leg=(ticker,draft,side,history)=>{
     const last=latest?.[side], ownDate=history.at(-1)?.[0];
-    const name=names[ticker]||ticker;
+    const name=relativeNames[ticker]||ticker;
     const prev=latest?.skipped?undefined:rows.at(-2)?.[side];
     const change=Number.isFinite(last)&&prev?signed((last/prev-1)*100):'&mdash;';
     return '<section class="relative-leg"><label for="relative-'+side+'">'+(side==='left'?'Numerator / left leg':'Denominator / right leg')+'</label>'
-      +'<input id="relative-'+side+'" name="'+side+'" list="relative-symbols" value="'+safe(draft)+'" placeholder="Type ticker" maxlength="15" autocomplete="off" spellcheck="false" required>'
+      +'<div class="relative-lookup"><input id="relative-'+side+'" name="'+side+'" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="relative-list-'+side+'" value="'+safe(draft)+'" placeholder="Ticker or company" maxlength="60" autocomplete="off" spellcheck="false" required>'
+      +'<div class="relative-list" id="relative-list-'+side+'" role="listbox" aria-label="Ticker suggestions" hidden></div></div>'
       +'<div class="relative-leg-name">'+safe(name)+'</div><strong class="relative-leg-price">'+money(last)+'</strong>'
       +'<span class="'+(Number.isFinite(last)&&prev?tone(last/prev-1):'muted')+'">'+change+' <small>last matched return</small></span>'
       +'<small class="muted">'+(ownDate?'History through '+safe(ownDate):'No history loaded')+'</small></section>';
@@ -2090,7 +2134,7 @@ function relativePage() {
     +'<div><dt>Beta</dt><dd>Beta measures how sensitive the left ticker was to the right ticker. For example, a beta of 1.5 means a one percentage point increase in the right ticker&rsquo;s daily return was associated with a 1.5 percentage point increase in the left ticker&rsquo;s return, on average. Swapping the tickers can change beta.</dd></div></dl>';
   const form='<section class="card relative-calc in"><div class="relative-toolbar"><span class="muted" role="status">'+safe(error?error+(latest?' Showing previous available history.':''):remote?'Market data loaded':latest?'Saved snapshot':'Loading daily history...')+'</span></div>'
     +(warnings.length?'<p class="relative-method muted" role="status">'+warnings.join(' ')+'</p>':'')
-    +'<form id="relative-form"><datalist id="relative-symbols">'+options+'</datalist><div class="relative-pair-grid">'+leg(left,draftLeft,'left',a)+stats+leg(right,draftRight,'right',b)+'</div>'+definitions
+    +'<form id="relative-form"><div class="relative-pair-grid">'+leg(left,draftLeft,'left',a)+stats+leg(right,draftRight,'right',b)+'</div>'+definitions
     +'<div class="relative-actions controls"><button id="relative-compare" type="submit" class="relative-primary">Compare pair</button><button id="relative-swap" type="button">&#8646; Swap legs</button><button id="relative-refresh" type="button">Reload data</button></div><p class="relative-validation muted" id="relative-validation" role="status"></p></form></section>';
   if(!rows.length) return head+form+card('Price ratio',safe(pair),' <p class="relative-empty">No overlapping daily close history. Choose two symbols with matching market sessions.</p>','','in');
   const ratioSeries=[
@@ -2128,8 +2172,15 @@ function relativePage() {
   const note='<p class="relative-method muted">'+safe(source)+' &middot; Statistics use simple returns between consecutive trading sessions with both closes available. The period row uses up to '+range+' daily returns. Rolling statistics and bands restart after a missing session. Bands use the '+bandWindow+'-session simple mean and sample standard deviation. Undefined statistics are shown as a dash.</p>';
   return head+form+chart+'<div class="relative-trends">'+trend('corr','Rolling correlation',['#7cd0d9','var(--amber)','var(--iv)'])+trend('beta','Rolling beta',['#7cd0d9','var(--amber)','var(--iv)'])+'</div>'+note;
 }
+function relativeSymbolForInput(value){
+  const symbol=relativeMath.normalizeSymbol(value);
+  if(!symbol) return '';
+  const matches=relativeMatches(value);
+  if(matches.length===1 && value.trim().length>=5 && matches[0][1]?.toUpperCase().startsWith(value.trim().toUpperCase())) return matches[0][0];
+  return symbol;
+}
 function applyRelativePair(left,right) {
-  left=relativeMath.normalizeSymbol(left); right=relativeMath.normalizeSymbol(right);
+  left=relativeSymbolForInput(left); right=relativeSymbolForInput(right);
   if(![left,right].every(t=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t))) {
     byId('relative-validation').textContent='Enter valid stock or ETF symbols.'; return;
   }
@@ -2138,7 +2189,55 @@ function applyRelativePair(left,right) {
 }
 function bindRelative() {
   const s=relativeSelection;
-  for(const side of ['left','right']) byId('relative-'+side)?.addEventListener('input',e=>{s[side==='left'?'draftLeft':'draftRight']=e.target.value;});
+  for(const side of ['left','right']){
+    const input=byId('relative-'+side),list=byId('relative-list-'+side);
+    if(!input||!list) continue;
+    const field=side==='left'?'draftLeft':'draftRight';
+    let active=-1, matches=[];
+    function closeList(){
+      list.hidden=true;
+      input.setAttribute('aria-expanded','false');
+      input.removeAttribute('aria-activedescendant');
+    }
+    function showList(query){
+      matches=relativeMatches(query);
+      active=-1;
+      input.removeAttribute('aria-activedescendant');
+      list.innerHTML=matches.map(([t,name],i)=>'<div id="'+list.id+'-'+i+'" role="option" aria-selected="false" data-symbol-index="'+i+'"><strong>'+safe(t)+'</strong><span>'+safe(name||'')+'</span></div>').join('')
+        ||'<div class="muted">Press Compare pair to look up an unlisted ticker.</div>';
+      list.hidden=false;
+      list.scrollTop=0;
+      input.setAttribute('aria-expanded','true');
+    }
+    function choose(i){
+      input.value=s[field]=matches[i][0];
+      closeList();
+    }
+    input.addEventListener('focus',()=>{input.select();showList('');});
+    input.addEventListener('mouseup',e=>{if(input.selectionStart===0&&input.selectionEnd===input.value.length) e.preventDefault();});
+    input.addEventListener('click',()=>{if(list.hidden) showList('');});
+    input.addEventListener('blur',closeList);
+    input.addEventListener('input',()=>{s[field]=input.value;showList(input.value);});
+    list.addEventListener('mousedown',e=>e.preventDefault());
+    list.addEventListener('click',e=>{
+      const option=e.target.closest('[data-symbol-index]');
+      if(option) choose(Number(option.dataset.symbolIndex));
+    });
+    input.addEventListener('keydown',e=>{
+      if(e.key==='Escape'){closeList();return;}
+      if(e.key==='Enter'&&!list.hidden&&active>=0){e.preventDefault();choose(active);return;}
+      if(!['ArrowDown','ArrowUp'].includes(e.key)) return;
+      e.preventDefault();
+      if(list.hidden) showList('');
+      if(!matches.length) return;
+      if(active>=0) list.children[active].setAttribute('aria-selected','false');
+      active=e.key==='ArrowDown'?(active+1)%matches.length:active<=0?matches.length-1:active-1;
+      const item=list.children[active];
+      item.setAttribute('aria-selected','true');
+      input.setAttribute('aria-activedescendant',item.id);
+      item.scrollIntoView({block:'nearest'});
+    });
+  }
   byId('relative-form')?.addEventListener('submit',e=>{e.preventDefault();applyRelativePair(s.draftLeft,s.draftRight);});
   byId('relative-swap')?.addEventListener('click',()=>applyRelativePair(s.draftRight,s.draftLeft));
   byId('relative-refresh')?.addEventListener('click',e=>{

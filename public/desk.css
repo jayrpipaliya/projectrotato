@@ -632,6 +632,14 @@ dialog,.tooltip{background:var(--control)}
 .relative-leg,.relative-metrics{padding:15px;border:1px solid var(--edge);border-radius:8px;background:var(--panel);min-width:0}
 .relative-leg{display:flex;flex-direction:column;align-items:flex-start;gap:7px}
 .relative-leg label,.relative-stat-title{font:600 12px var(--mono);color:var(--muted)}
+.relative-calc:focus-within{position:relative;z-index:5}
+.relative-lookup{position:relative;width:100%}
+.relative-list{position:absolute;inset:calc(100% + 4px) 0 auto;max-height:min(255px,35vh);overflow:auto;overscroll-behavior:contain;z-index:12;border:1px solid var(--edge);border-radius:7px;background:var(--panel);box-shadow:0 10px 22px #0005}
+.relative-list>div{display:flex;align-items:center;gap:8px;padding:9px 10px;font-size:12px;color:var(--muted)}
+.relative-list [role=option]{cursor:pointer}
+.relative-list strong{min-width:5ch;color:var(--text);font:600 12px var(--mono)}
+.relative-list [role=option]:hover,.relative-list [aria-selected=true]{background:var(--control)}
+.relative-list [role=option]:hover strong,.relative-list [aria-selected=true] strong{color:var(--amber)}
 .relative-leg input{background:var(--control);border:1px solid var(--edge);border-radius:7px;padding:9px 10px;color:var(--text);font:600 20px var(--mono);width:100%;text-transform:uppercase;box-sizing:border-box}
 .relative-leg input:focus-visible{outline:1px solid var(--amber);outline-offset:1px}
 .relative-leg-name{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
