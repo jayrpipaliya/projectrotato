@@ -658,6 +658,14 @@ dialog,.tooltip{background:var(--control)}
 .relative-ratio-card .draw{width:100%;height:auto;max-height:480px}
 .relative-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .relative-trend-card{min-width:0}
+.relative-trend-card .card-head{flex-wrap:wrap;gap:8px}
+.relative-window-buttons{display:flex;gap:5px}
+.relative-window-buttons button{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;font:12px var(--mono);color:var(--muted);border:1px solid var(--edge);border-radius:6px;background:transparent;cursor:pointer}
+.relative-window-buttons button::before{content:"";width:13px;height:2px;background:var(--window-color)}
+.relative-window-buttons button[aria-pressed=true]{color:var(--text);background:var(--panel)}
+.relative-window-buttons button[aria-pressed=false]::before{opacity:.25}
+.relative-window-buttons button[aria-pressed=false]{text-decoration:line-through}
+.relative-window-buttons button:hover,.relative-window-buttons button:focus-visible{border-color:var(--window-color)}
 .relative-trend-card .draw{width:100%;height:auto}
 .relative-icon svg{display:block;margin:auto}
 .relative-definitions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px 24px;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--edge)}

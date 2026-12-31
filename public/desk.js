@@ -2047,6 +2047,7 @@ function ratioPage() {
     +ratioStudy(pair);
 }
 
+const hiddenRelativeWindows=new Set();
 const relativeSelection={left:'SMH',right:'QQQ',draftLeft:'SMH',draftRight:'QQQ',range:252,bandWindow:20};
 const relativeHistories=new Map(), relativeErrors=new Map();
 const relativeKey=()=>relativeSelection.left+'/'+relativeSelection.right;
@@ -2117,11 +2118,17 @@ function relativePage() {
   const chart=card('Daily close ratio',safe(pair)+' spread',kpis+plotFrame('Price ratio and standard-deviation bands. Use arrow keys to inspect sessions.',grid(y,ticks,fmt),bandArea('upper2','lower2','var(--iv)',.07)+bandArea('upper1','lower1','var(--iv)',.13)+chartPaths(rows,ratioSeries,x,y),axis(rows,x,r=>shortYear(r.date)),true)
     +'<div class="chart-note"><span>'+rows.length+' matched sessions &middot; '+safe(result.first)+' to '+safe(result.last)+'</span>'+chartKey(ratioSeries)+'</div>',ranges+bandPicker,'relative-ratio-card in');
   const trend=(metric,title,colors)=>{
-    const series=relativeMath.windows.map((n,i)=>({key:metric+n,label:n+'D',color:colors[i],width:i===1?2:1.2}));
+    const choices=relativeMath.windows.map((n,i)=>({key:metric+n,label:n+'D',color:colors[i],width:i===1?2:1.2}));
+    const series=choices.filter(item=>!hiddenRelativeWindows.has(item.key));
+    const toggles='<div class="relative-window-buttons" role="group" aria-label="'+title+' windows">'+choices.map(({key,label,color})=>
+      '<button type="button" data-relative-window="'+key+'" aria-pressed="'+!hiddenRelativeWindows.has(key)+'" style="--window-color:'+color+'">'+label+'</button>'
+    ).join('')+'</div>';
+    const panel=body=>card('Rolling relationship',title,body,toggles,'relative-trend-card in');
+    if(!series.length) return panel('<p class="relative-empty">Select a window to show '+title.toLowerCase()+'.</p>');
     const values=rows.flatMap(r=>series.map(s=>r[s.key])).filter(Number.isFinite);
-    if(!values.length) return card('Rolling relationship',title,'<p class="relative-empty">Requires consecutive returns and a varying benchmark. Correlation also needs variation in both legs.</p>','','in');
+    if(!values.length) return panel('<p class="relative-empty">Requires consecutive returns and a varying benchmark. Correlation also needs variation in both legs.</p>');
     const domain=metric==='corr'?{y:v=>B-(v+1)/2*(B-T),ticks:[1,.5,0,-.5,-1]}:scale([...values,0,1]);
-    return card('Rolling relationship',title,plotFrame(title+' over time',grid(domain.y,domain.ticks,v=>v.toFixed(2)),chartPaths(rows,series,x,domain.y),axis(rows,x,r=>shortYear(r.date)))+'<div class="chart-note">'+chartKey(series)+'</div>','','relative-trend-card in');
+    return panel(plotFrame(title+' over time',grid(domain.y,domain.ticks,v=>v.toFixed(2)),chartPaths(rows,series,x,domain.y),axis(rows,x,r=>shortYear(r.date))));
   };
   const source=remote?[...new Set([remote.histories[left].source,remote.histories[right].source])].join(' / '):'Saved dashboard snapshot';
   const note='<p class="relative-method muted">'+safe(source)+' &middot; Statistics use simple returns between consecutive trading sessions with both closes available. The period row uses up to '+range+' daily returns. Rolling statistics and bands restart after a missing session. Bands use the '+bandWindow+'-session simple mean and sample standard deviation. Undefined statistics are shown as a dash.</p>';
@@ -2145,6 +2152,15 @@ function bindRelative() {
     Promise.resolve(loadPageData(true)).finally(()=>{if(button.isConnected){button.disabled=false;button.textContent='Reload data';}});
   });
   for(const button of document.querySelectorAll('[data-relative-range]')) button.addEventListener('click',()=>{s.range=Number(button.dataset.relativeRange);render();});
+  for(const button of document.querySelectorAll('[data-relative-window]')){
+    button.addEventListener('click',()=>{
+      const key=button.dataset.relativeWindow;
+      if(hiddenRelativeWindows.has(key)) hiddenRelativeWindows.delete(key);
+      else hiddenRelativeWindows.add(key);
+      render();
+      document.querySelector('[data-relative-window="'+key+'"]')?.focus({preventScroll:true});
+    });
+  }
   byId('relative-band')?.addEventListener('change',e=>{s.bandWindow=Number(e.target.value);render();byId('relative-band')?.focus({preventScroll:true});});
 }
 
