@@ -109,3 +109,33 @@ class BlobBudgetTests(unittest.TestCase):
             path = market.history_path(Path(tmp), {"files": {"spy_us_d.csv": entry}}, "spy_us_d.csv")
             self.assertEqual(path.read_bytes(), original)
             fetch.assert_called_once_with("mock")
+
+    def test_public_cache_skips_manual_refresh_and_errors(self):
+        import app
+        from fastapi.testclient import TestClient
+        from fastapi.responses import JSONResponse
+
+        with patch.object(app, "restore_market"):
+            client = TestClient(app.app)
+            endpoint = next(route for route in app.app.routes if route.path == "/api/mag7-flow")
+            with patch.object(endpoint.dependant, "call", return_value={"ok": True}) as handler:
+                header = "Vercel-CDN-Cache-Control"
+                self.assertEqual(client.get("/api/mag7-flow").headers[header], "public, max-age=120")
+                for query in ("?force=true", "?refresh=1"):
+                    self.assertNotIn(header, client.get("/api/mag7-flow" + query).headers)
+                handler.return_value = JSONResponse({"error": "offline"}, status_code=503)
+                self.assertNotIn(header, client.get("/api/mag7-flow").headers)
+
+    def test_full_refresh_has_two_writes_and_failed_pack_preserves_pointer(self):
+        files = {f"asset{i}_us_d.csv": str(i).encode() for i in range(60)}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(market, "get_blob_token", return_value="token"), patch.object(
+            market, "blob_put", side_effect=[{"url": "https://storage.test/prices"}, {"etag": "v1"}, None]
+        ) as put:
+            root = Path(tmp)
+            first = market.publish_market(root, files, {}, "2026-12-28", {})
+            self.assertEqual(put.call_count, 2)
+            self.assertEqual(len(first["files"]), 60)
+            with self.assertRaises(OSError):
+                market.publish_market(root, {"asset1_us_d.csv": b"changed"}, {}, "2026-12-29", first)
+            self.assertEqual(put.call_count, 3)
+            self.assertEqual(market.read_publication(root), first)

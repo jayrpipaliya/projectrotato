@@ -53,6 +53,11 @@ from data_manager import load_ticker_data
 app = FastAPI(title="Half Past Nine Preview API")
 
 
+# These public analytics have no user-specific state. Live options and manual
+# refreshes must always run on the origin.
+SHARED_ANALYTICS = {"/api/market-data", "/api/confluence", "/api/mag7-flow", "/api/ratio-rotations"}
+
+
 @app.middleware("http")
 async def pin_market_publication(request: Request, call_next):
     if request.method != "GET" or not request.url.path.startswith("/api/") or request.url.path.startswith("/api/cron/") or request.url.path in {"/api/market-clock", "/api/market-cap-leaders"}:
@@ -64,7 +69,14 @@ async def pin_market_publication(request: Request, call_next):
         await run_in_threadpool(durable_storage.restore_auxiliary, runtime, f"gamma/{gamma_route[1].upper()}/")
     context = data_manager.market_read_version.set(read_publication(runtime))
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        if (request.url.path in SHARED_ANALYTICS and response.status_code == 200
+                and "force" not in request.query_params and "refresh" not in request.query_params
+                and "authorization" not in request.headers and "set-cookie" not in response.headers
+                and "cache-control" not in response.headers):
+            response.headers["Vercel-CDN-Cache-Control"] = "public, max-age=120"
+            response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+        return response
     finally:
         data_manager.market_read_version.reset(context)
 
