@@ -60,7 +60,15 @@
   function normalizeSymbol(value) {
     return value.trim().toUpperCase().replace(/^(BRK|BF)\.([AB])$/, '$1-$2');
   }
-  const api={normalizeSymbol,align,moments,calculate,windows};
+  function rollingAxis(values, metric) {
+    const low=Math.min(...values), high=Math.max(...values);
+    // Keep five distinct two-decimal tick labels even at the correlation limits.
+    const padding=Math.max((high-low)*0.06,(0.045-(high-low))/(metric==="corr"?1:2));
+    const bottom=metric==='corr'?Math.max(-1,low-padding):low-padding;
+    const top=metric==='corr'?Math.min(1,high+padding):high+padding;
+    return {bottom,top,ticks:Array.from({length:5},(_,i)=>top-i*(top-bottom)/4)};
+  }
+  const api={rollingAxis,normalizeSymbol,align,moments,calculate,windows};
   if(typeof module!=='undefined'&&module.exports) module.exports=api;
   else root.relativeMath=api;
 })(globalThis);

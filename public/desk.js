@@ -2127,7 +2127,8 @@ function relativePage() {
     if(!series.length) return panel('<p class="relative-empty">Select a window to show '+title.toLowerCase()+'.</p>');
     const values=rows.flatMap(r=>series.map(s=>r[s.key])).filter(Number.isFinite);
     if(!values.length) return panel('<p class="relative-empty">Requires consecutive returns and a varying benchmark. Correlation also needs variation in both legs.</p>');
-    const domain=metric==='corr'?{y:v=>B-(v+1)/2*(B-T),ticks:[1,.5,0,-.5,-1]}:scale([...values,0,1]);
+    const {bottom,top,ticks}=relativeMath.rollingAxis(values,metric);
+    const domain={y:v=>B-(v-bottom)/(top-bottom)*(B-T),ticks};
     return panel(plotFrame(title+' over time',grid(domain.y,domain.ticks,v=>v.toFixed(2)),chartPaths(rows,series,x,domain.y),axis(rows,x,r=>shortYear(r.date))));
   };
   const source=remote?[...new Set([remote.histories[left].source,remote.histories[right].source])].join(' / '):'Saved dashboard snapshot';

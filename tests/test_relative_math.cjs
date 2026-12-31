@@ -67,3 +67,14 @@ test('share-class aliases preserve other tickers',()=>{
   for(const name of ['BRK.B','brk-b',' brk.b ']) assert.equal(normalizeSymbol(name),'BRK-B');
   assert.equal(normalizeSymbol('VOD.L'),'VOD.L');
 });
+
+test('rolling axes fit visible lines and keep correlation inside its bounds',()=>{
+  const {rollingAxis}=require('../public/relative-math.js');
+  for(const [metric,values] of [['corr',[.81,.95]],['corr',[1]],['corr',[-1]],['beta',[1.6,1.8]],['beta',[-.3,-.3]]]){
+    const {top,bottom,ticks}=rollingAxis(values,metric);
+    assert.ok(top>=Math.max(...values)&&bottom<=Math.min(...values));
+    assert.ok(top-bottom<.25);
+    assert.equal(new Set(ticks.map(t=>t.toFixed(2))).size,5);
+    if(metric==='corr') assert.ok(top<=1&&bottom>=-1);
+  }
+});
