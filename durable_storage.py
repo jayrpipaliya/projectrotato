@@ -103,16 +103,32 @@ def blob_put(pathname, content, content_type="application/octet-stream", *, over
         return None
 
 
-def blob_get(download_url, *, with_etag=False, allow_missing=False):
+def blob_get(download_url, *, with_etag=False, allow_missing=False, byte_range=None, if_none_match=None):
     token = get_blob_token()
     if not token:
         return None
     req = urllib.request.Request(download_url, headers={"Authorization": f"Bearer {token}"})
+    if if_none_match:
+        req.add_header("If-None-Match", if_none_match)
+    if byte_range is not None:
+        offset, size = byte_range
+        req.add_header("Range", f"bytes={offset}-{offset + size - 1}")
+        req.add_header("Accept-Encoding", "identity")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            content = resp.read()
+            if byte_range is not None:
+                expected = f"bytes {offset}-{offset + size - 1}/"
+                if resp.status != 206 or not resp.headers.get("Content-Range", "").startswith(expected):
+                    raise OSError("Storage did not honor the requested byte range")
+                content = resp.read(size + 1)
+                if len(content) != size:
+                    raise OSError("Incomplete market file range")
+            else:
+                content = resp.read()
             return (content, resp.headers.get("ETag")) if with_etag else content
     except Exception as e:
+        if if_none_match and getattr(e, "code", None) == 304:
+            return None
         if allow_missing and getattr(e, "code", None) == 404:
             return b"", None
         logger.warning(f"[Storage] Failed to get blob {download_url}: {e}")

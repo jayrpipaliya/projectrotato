@@ -25,7 +25,7 @@ const names = {
 };
 const explorerSymbols = new Set([...Object.keys(data.prices), ...Object.keys(names)]);
 const tickerLabel = t => names[t] ? t+' · '+names[t] : t;
-const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',leaders:'Market Cap Leaders',developer:'About the Creator'};
+const titles = {overview:'Market Overview',opportunities:'Opportunities',charts:'Single Ticker',gamma:'Gamma Exposure',volatility:'Volatility Pricing',bias:'Bias Matrix',sector:'Index & Sector Flow',mag7:'Magnificent 7 Flow',ratios:'Synthetic Ratio Rotations',relative:'Relative Trading',leaders:'Market Cap Leaders',developer:'About the Creator'};
 const oppsSelection = {horizon:'All', regime:'All', sort:'discount', ticker:'All'};
 const selectedExpiryByTicker = new Map();
 const expandedOppTickers = new Set();
@@ -2046,6 +2046,91 @@ function ratioPage() {
     +ratioStudy(pair);
 }
 
+const relativeSelection={left:'SMH',right:'QQQ',draftLeft:'SMH',draftRight:'QQQ',range:252,bandWindow:20};
+const relativeHistories=new Map(), relativeErrors=new Map();
+const relativeKey=()=>relativeSelection.left+'/'+relativeSelection.right;
+const relativeFmt=(v,digits=2)=>Number.isFinite(v)?v.toFixed(digits):'&mdash;';
+function relativeData() {
+  const {left,right}=relativeSelection, remote=relativeHistories.get(relativeKey());
+  const saved=t=>(data.prices[t]||[]).map(row=>[row[0],row[4]]);
+  const a=remote?.histories[left]?.rows||saved(left), b=remote?.histories[right]?.rows||saved(right);
+  const result=relativeMath.calculate(a,b,relativeSelection.range,relativeSelection.bandWindow);
+  return {result,remote,a,b};
+}
+function relativePage() {
+  const {left,right,draftLeft,draftRight,range,bandWindow}=relativeSelection, pair=relativeKey();
+  const {result,remote,a,b}=relativeData(), {rows,latest,overall}=result;
+  const error=relativeErrors.get(pair)||'';
+  const head=hero('Relative value','Relative Trading','Compare two assets, measure their return relationship, and track the price ratio.',latest?.date,true,'LAST MATCHED SESSION');
+  const options=[...new Set([...explorerSymbols,left,right])].filter(t=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t)).sort().map(t=>'<option value="'+safe(t)+'">'+safe(names[t]||t)+'</option>').join('');
+  const leg=(ticker,draft,side,history)=>{
+    const last=latest?.[side], ownDate=history.at(-1)?.[0];
+    const name=names[ticker]||ticker;
+    const prev=rows.at(-2)?.[side];
+    const change=Number.isFinite(last)&&prev?signed((last/prev-1)*100):'&mdash;';
+    return '<section class="relative-leg"><label for="relative-'+side+'">'+(side==='left'?'Numerator / left leg':'Denominator / right leg')+'</label>'
+      +'<input id="relative-'+side+'" name="'+side+'" list="relative-symbols" value="'+safe(draft)+'" placeholder="Type ticker" maxlength="15" autocomplete="off" spellcheck="false" required>'
+      +'<div class="relative-leg-name">'+safe(name)+'</div><strong class="relative-leg-price">'+money(last)+'</strong>'
+      +'<span class="'+(Number.isFinite(last)&&prev?tone(last/prev-1):'muted')+'">'+change+' <small>last matched return</small></span>'
+      +'<small class="muted">'+(ownDate?'History through '+safe(ownDate):'No history loaded')+'</small></section>';
+  };
+  const rowsOfStats=relativeMath.windows.map(n=>[n+'D rolling',latest?.rolling[n]]).concat([[range+'D period',overall]]);
+  const stats='<div class="relative-metrics"><div class="relative-stat-title">Return relationship <small>'+safe(left)+' on '+safe(right)+'</small></div><table class="relative-stat-table"><thead><tr><th>Window</th><th>Correlation</th><th>Beta</th></tr></thead><tbody>'
+    +rowsOfStats.map(([label,m],i)=>'<tr class="'+(i===3?'relative-full-period':'')+'"><th scope="row">'+label+'</th><td title="'+(m?.count||0)+' matching returns">'+relativeFmt(m?.correlation)+'</td><td>'+relativeFmt(m?.beta)+'</td></tr>').join('')+'</tbody></table></div>';
+  const form='<section class="card relative-calc in"><div class="relative-toolbar"><span class="muted" role="status">'+safe(error?error+(latest?' Showing previous available history.':''):remote?'Market data loaded':latest?'Saved snapshot':'Loading daily history...')+'</span></div>'
+    +'<form id="relative-form"><datalist id="relative-symbols">'+options+'</datalist><div class="relative-pair-grid">'+leg(left,draftLeft,'left',a)+stats+leg(right,draftRight,'right',b)+'</div>'
+    +'<div class="relative-actions controls"><button id="relative-compare" type="submit" class="relative-primary">Compare pair</button><button id="relative-swap" type="button">&#8646; Swap legs</button><button id="relative-refresh" type="button">Reload data</button></div><p class="relative-validation muted" id="relative-validation" role="status"></p></form></section>';
+  if(!rows.length) return head+form+card('Price ratio',safe(pair),' <p class="relative-empty">No overlapping daily close history. Choose two symbols with matching market sessions.</p>','','in');
+  const ratioSeries=[{key:'ratio',label:safe(pair),color:'var(--text)',width:2.3},{key:'mean',label:bandWindow+'D mean',color:'var(--amber)',width:1.6},{key:'upper1',label:'+1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'lower1',label:'-1&sigma;',color:'var(--iv)',dash:'3 4'},{key:'upper2',label:'+2&sigma;',color:'var(--red)',dash:'5 4'},{key:'lower2',label:'-2&sigma;',color:'var(--green)',dash:'5 4'}];
+  const x=i=>L+(R-L)*i/Math.max(1,rows.length-1), {y,ticks}=scale(rows.flatMap(r=>ratioSeries.map(s=>r[s.key])).filter(Number.isFinite));
+  const bandArea=(upper,lower,fill,opacity)=>{
+    const points=rows.map((r,i)=>({r,i})).filter(({r})=>Number.isFinite(r[upper])&&Number.isFinite(r[lower]));
+    if(points.length<2) return '';
+    const path=points.map(({r,i},j)=>(j?'L':'M')+x(i).toFixed(2)+','+y(r[upper]).toFixed(2)).join('')+points.reverse().map(({r,i})=>'L'+x(i).toFixed(2)+','+y(r[lower]).toFixed(2)).join('')+'Z';
+    return '<path d="'+path+'" fill="'+fill+'" opacity="'+opacity+'"/>';
+  };
+  const fmt=v=>relativeFmt(v,4);
+  hoverSeries={size:rows.length,x,y:i=>y(rows[i].ratio),text:i=>{
+    const r=rows[i]; return safe(r.date)+' &middot; '+safe(pair)+' '+fmt(r.ratio)+'<br>Mean '+fmt(r.mean)+' &middot; Z '+relativeFmt(r.z)+'<br>-2&sigma; '+fmt(r.lower2)+' &middot; +2&sigma; '+fmt(r.upper2)+'<br>20D corr '+relativeFmt(r.corr20)+' &middot; beta '+relativeFmt(r.beta20);
+  }};
+  const kpi=(label,value,sub)=>'<div class="gamma-kpi"><small>'+label+'</small><strong>'+value+'</strong><small>'+sub+'</small></div>';
+  const kpis='<div class="relative-ratio-kpis">'+kpi('Current ratio',fmt(latest.ratio),safe(pair))+kpi('Rolling mean',fmt(latest.mean),bandWindow+' sessions')+kpi('Standard deviation',fmt(latest.sd),'Sample &sigma;')+kpi('Z-score',relativeFmt(latest.z),'Distance from mean')+'</div>';
+  const ranges=[[21,'1M'],[63,'3M'],[126,'6M'],[252,'1Y'],[500,'2Y']].map(([n,label])=>'<button type="button" data-relative-range="'+n+'" aria-pressed="'+(range===n)+'">'+label+'</button>').join('');
+  const bandPicker='<label>Bands <select id="relative-band">'+[10,20,50,60,120].map(n=>'<option value="'+n+'" '+(bandWindow===n?'selected':'')+'>'+n+'D</option>').join('')+'</select></label>';
+  const chart=card('Daily close ratio',safe(pair)+' spread',kpis+plotFrame('Price ratio and standard-deviation bands. Use arrow keys to inspect sessions.',grid(y,ticks,fmt),bandArea('upper2','lower2','var(--iv)',.07)+bandArea('upper1','lower1','var(--iv)',.13)+chartPaths(rows,ratioSeries,x,y),axis(rows,x,r=>shortYear(r.date)),true)
+    +'<div class="chart-note"><span>'+rows.length+' matched sessions &middot; '+safe(result.first)+' to '+safe(result.last)+'</span>'+chartKey(ratioSeries)+'</div>',ranges+bandPicker,'relative-ratio-card in');
+  const trend=(metric,title,colors)=>{
+    const series=relativeMath.windows.map((n,i)=>({key:metric+n,label:n+'D',color:colors[i],width:i===1?2:1.2}));
+    const values=rows.flatMap(r=>series.map(s=>r[s.key])).filter(Number.isFinite);
+    if(!values.length) return card('Rolling relationship',title,'<p class="relative-empty">Not enough overlapping returns for rolling statistics.</p>','','in');
+    const domain=metric==='corr'?{y:v=>B-(v+1)/2*(B-T),ticks:[1,.5,0,-.5,-1]}:scale([...values,0,1]);
+    return card('Rolling relationship',title,plotFrame(title+' over time',grid(domain.y,domain.ticks,v=>v.toFixed(2)),chartPaths(rows,series,x,domain.y),axis(rows,x,r=>shortYear(r.date)))+'<div class="chart-note">'+chartKey(series)+'</div>','','relative-trend-card in');
+  };
+  const source=remote?[...new Set([remote.histories[left].source,remote.histories[right].source])].join(' / '):'Saved dashboard snapshot';
+  const note='<p class="relative-method muted">'+safe(source)+' &middot; Statistics use simple returns between consecutive matched closes, not price levels. Correlation measures direction and beta measures '+safe(left)+' sensitivity to '+safe(right)+' (covariance / benchmark variance). The period row uses up to '+range+' matched returns ('+overall.count+' available); rolling windows require the full number of observations. Bands use the '+bandWindow+'-session simple mean and sample standard deviation. Undefined statistics are shown as a dash.</p>';
+  return head+form+chart+'<div class="relative-trends">'+trend('corr','Rolling correlation',['#7cd0d9','var(--amber)','var(--iv)'])+trend('beta','Rolling beta',['#7cd0d9','var(--amber)','var(--iv)'])+'</div>'+note;
+}
+function applyRelativePair(left,right) {
+  left=left.trim().toUpperCase(); right=right.trim().toUpperCase();
+  if(![left,right].every(t=>/^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(t))) {
+    byId('relative-validation').textContent='Enter valid stock or ETF symbols.'; return;
+  }
+  Object.assign(relativeSelection,{left,right,draftLeft:left,draftRight:right});
+  render();
+}
+function bindRelative() {
+  const s=relativeSelection;
+  for(const side of ['left','right']) byId('relative-'+side)?.addEventListener('input',e=>{s[side==='left'?'draftLeft':'draftRight']=e.target.value;});
+  byId('relative-form')?.addEventListener('submit',e=>{e.preventDefault();applyRelativePair(s.draftLeft,s.draftRight);});
+  byId('relative-swap')?.addEventListener('click',()=>applyRelativePair(s.draftRight,s.draftLeft));
+  byId('relative-refresh')?.addEventListener('click',e=>{
+    const button=e.currentTarget; button.disabled=true; button.textContent='Loading...';
+    Promise.resolve(loadPageData(true)).finally(()=>{if(button.isConnected){button.disabled=false;button.textContent='Reload data';}});
+  });
+  for(const button of document.querySelectorAll('[data-relative-range]')) button.addEventListener('click',()=>{s.range=Number(button.dataset.relativeRange);render();});
+  byId('relative-band')?.addEventListener('change',e=>{s.bandWindow=Number(e.target.value);render();byId('relative-band')?.focus({preventScroll:true});});
+}
+
 function compactMoney(value, isSigned = false, trillionDecimals = 3) {
   if (!Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
@@ -2451,6 +2536,7 @@ function dataKey() {
   if(page==='overview'||page==='sector'||page==='mag7'||page==='opportunities'||page==='leaders') return page;
   if(page==='bias') return page+'/'+biasSelection.scope;
   if(page==='ratios') return page;
+  if(page==='relative') return page+'/'+relativeKey();
   if(page==='charts') return page+'/'+state.symbol+'/'+explorerSelection.horizon+'/'+explorerSelection.view;
   if(page==='volatility') return page+'/'+state.symbol+'/'+volSelection.expiry;
   if(page==='gamma') return page+'/'+state.symbol;
@@ -2644,18 +2730,18 @@ function gammaSessionDate(payload,fallback) {
 async function hydrateView(page,symbol,force) {
   const requestedSession=state.gammaDate;
   if(page==='sector'){
-    const items=await readBackend('confluence?scope=core',{cache:'no-store'});
+    const items=await readBackend('confluence?scope=core'+(force?'&refresh=1':''));
     const snapshot=new Map(items.filter(a=>a.score_version===2&&a.metrics?.date&&Number.isFinite(a.metrics.close)).map(a=>[a.ticker,a.metrics]));
     if(!snapshot.size) throw new Error('Sector data unavailable');
     sectorSnapshot=snapshot;
   }
   if(page==='overview'){
-    applyMarketResponse(await readBackend('market-data',{cache:'no-store'}));
+    applyMarketResponse(await readBackend(force?'market-data?refresh=1':'market-data'));
   }
   if(page==='mag7'){
     if(!force) mag7RefreshMessage='';
-    const loadFlow=async()=>{
-      const payload=await readBackend(force?'mag7-flow?force=true':'mag7-flow',{cache:'no-store'}), date=payload.freshness?.as_of;
+    const loadFlow=async(bypass=false)=>{
+      const payload=await readBackend(force?'mag7-flow?force=true':bypass?'mag7-flow?refresh=1':'mag7-flow'), date=payload.freshness?.as_of;
       const members=data.bias.groups.mag7, tickers=[...members,'QQQ'];
       if(!expiryPattern.test(date||'')||members.some(t=>payload.metrics?.[t]?.date!==date)||tickers.some(t=>{
         const rows=payload.history?.[t];
@@ -2676,12 +2762,12 @@ async function hydrateView(page,symbol,force) {
       mag7RefreshMessage='Using validated daily closes from Yahoo Finance.';
     }else if(!force&&payload.freshness?.refresh_needed){
       await refreshFlow(false);
-      await loadFlow();
+      await loadFlow(true);
     }
   }
   if(page==='bias'){
     const scope=biasSelection.scope;
-    const items=await readBackend('confluence?scope='+encodeURIComponent(scope),{cache:'no-store'});
+    const items=await readBackend('confluence?scope='+encodeURIComponent(scope)+(force?'&refresh=1':''));
     if(!Array.isArray(items)) throw new Error('No confluence results returned.');
     const validItems=items.filter(item=>item?.metrics?.edge_match&&Array.isArray(item.checklist)).map(item=>({
       ...item,checklist:item.checklist.map(layer=>({...layer,points:Number(layer.points)||0}))
@@ -2693,10 +2779,18 @@ async function hydrateView(page,symbol,force) {
     remoteBias.set(scope,validItems);
     if(scope==='core'&&validItems.length) saveCachedSnapshot({bias_assets:validItems});
   }
+  if(page==='relative'){
+    const {left,right}=relativeSelection, key=left+'/'+right;
+    const query=new URLSearchParams({left,right});
+    const payload=await readBackend('relative-trading?'+query,{cache:'no-store'});
+    if(payload.left!==left||payload.right!==right||![left,right].every(t=>Array.isArray(payload.histories?.[t]?.rows)&&payload.histories[t].rows.length>=2)) throw new Error('Incomplete pair history.');
+    relativeHistories.set(key,payload);
+    relativeErrors.delete(key);
+  }
   if(page==='ratios'){
     if(!force) ratioRefreshMessage='';
-    const loadRatios=async()=>{
-      const payload=await readBackend('ratio-rotations',{cache:'no-store'}), next=new Map();
+    const loadRatios=async(bypass=false)=>{
+      const payload=await readBackend(force||bypass?'ratio-rotations?refresh=1':'ratio-rotations'), next=new Map();
       for(const [pair] of breadthPairs){
         const item=payload.ratios?.[pair];
         if(!item) throw new Error('A complete ratio snapshot is unavailable.');
@@ -2718,7 +2812,7 @@ async function hydrateView(page,symbol,force) {
     const needsRefresh=await loadRatios();
     if(!force&&needsRefresh){
       await refreshRatios(false);
-      await loadRatios();
+      await loadRatios(true);
     }
   }
   if(page==='leaders'){
@@ -2868,6 +2962,10 @@ async function fetchPageData(key,force) {
         mag7RefreshMessage=error.message;
         render();
       }
+      else if(page==='relative'){
+        relativeErrors.set(relativeKey(),error.message);
+        render();
+      }
       else if(page==='ratios'){
         ratioRefreshMessage=error.message;
         render();
@@ -2922,6 +3020,7 @@ function render() {
   if(page==='overview') html=hero('Market overview','Market desk.','Price action, volatility and estimated gamma exposure in one workspace.',(data.overview.assets.SPY?.freshness?.as_of||data.prices.SPY.at(-1)[0])).replace('class="hero"','class="hero market-sheen"')+marketOverview();
   if(page==='charts') html=tickerExplorer(date);
   if(page==='ratios') html=ratioPage();
+  if(page==='relative') html=relativePage();
   if(page==='leaders') html=leadersPage();
   if(page==='volatility') html=volatilityPage(date);
   if(page==='opportunities') html=opportunitiesPage();
@@ -2964,6 +3063,7 @@ function render() {
   if(page==='volatility'){bindVolatility();bindVolStudyTips();void loadForwardPair();}
   if(page==='opportunities') bindOpportunities();
   if(page==='leaders') bindLeaders();
+  if(page==='relative') bindRelative();
   if(page==='bias') void loadBiasStudy();
   byId('explorer-symbol')?.addEventListener('change',e=>{choose(e.target.value);byId('explorer-symbol')?.focus({preventScroll:true});});
   byId('explorer-refresh')?.addEventListener('click',e=>{

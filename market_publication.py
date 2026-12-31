@@ -4,11 +4,11 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -40,12 +40,22 @@ def publication_dir(runtime: Path, snapshot_id: str):
 _file_locks = [Lock() for _ in range(32)]
 
 
+def _pack_key(version):
+    return f"market/versions/{version}.pack"
+
+
 def _object_key(version, name):
     return f"market/versions/{version}/{name}.gz"
 
 
 def _valid_entry(name, entry):
-    return (isinstance(entry, dict) and re.fullmatch(r"[a-z0-9_.-]+\.csv", name)
+    if not isinstance(entry, dict):
+        return False
+    if "offset" in entry or "size" in entry:
+        if (type(entry.get("offset")) is not int or type(entry.get("size")) is not int
+                or entry["offset"] < 0 or not 0 < entry["size"] <= 32 * 1024 * 1024):
+            return False
+    return (re.fullmatch(r"[a-z0-9_.-]+\.csv", name)
             and re.fullmatch(r"[a-f0-9]{32}", entry.get("version", ""))
             and re.fullmatch(r"[a-f0-9]{64}", entry.get("sha256", "")))
 
@@ -61,13 +71,18 @@ def history_path(runtime, manifest, name):
     with _file_locks[hash(path) % len(_file_locks)]:
         if path.is_file():
             return path
-        obj = blob_lookup(_object_key(entry["version"], name))
-        compressed = blob_get(obj["url"]) if obj else None
+        if "offset" in entry:
+            obj = blob_lookup(_pack_key(entry["version"]))
+            compressed = blob_get(obj["url"], byte_range=(entry["offset"], entry["size"])) if obj else None
+        else:
+            # Existing individual gzip objects remain readable after a partial refresh.
+            obj = blob_lookup(_object_key(entry["version"], name))
+            compressed = blob_get(obj["url"]) if obj else None
         if not compressed:
             raise OSError(f"Unable to retrieve published history for {name}")
         try:
-            content = gzip.decompress(compressed)
-        except (EOFError, OSError) as exc:
+            content = lzma.decompress(compressed) if "offset" in entry else gzip.decompress(compressed)
+        except (EOFError, OSError, lzma.LZMAError) as exc:
             raise OSError(f"Incomplete history for {name}") from exc
         if hashlib.sha256(content).hexdigest() != entry["sha256"]:
             raise OSError(f"History checksum failed for {name}")
@@ -99,17 +114,15 @@ def publish_market(runtime: Path, files: dict[str, bytes], assets: dict, session
         changed.append(name)
         entries[name] = entry
     if blob_token and changed:
-        def upload(name):
-            uploaded = blob_put(_object_key(snapshot_id, name), gzip.compress(files[name], mtime=0),
-                                "application/gzip", overwrite=False)
-            if not uploaded or not uploaded.get("url"):
-                raise OSError(f"Could not upload market history for {name}")
-
-        # Fail fast on a paused store before starting the remaining uploads.
-        upload(changed[0])
-        if len(changed) > 1:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(upload, changed[1:]))
+        # Each member is independently compressed, so a reader fetches a single range.
+        pack = bytearray()
+        for name in sorted(changed):
+            compressed = lzma.compress(files[name], preset=5)
+            entries[name].update(offset=len(pack), size=len(compressed))
+            pack.extend(compressed)
+        uploaded = blob_put(_pack_key(snapshot_id), bytes(pack), overwrite=False)
+        if not uploaded or not uploaded.get("url"):
+            raise OSError("Could not upload the completed market snapshot")
     if (entries and entries == previous.get("files") and previous.get("assets") == assets
             and previous.get("as_of") == session and (not blob_token or previous.get("etag"))):
         return previous
@@ -144,10 +157,13 @@ def restore_market(runtime: Path, *, force=False):
             pointer = blob_lookup(_manifest_key)
             if not pointer:
                 return
-            content, etag = blob_get(pointer["url"], with_etag=True) or (b"{}", None)
+            current = read_publication(runtime)
+            options = {"with_etag": True}
+            if current.get("etag") and not force:
+                options["if_none_match"] = current["etag"]
+            content, etag = blob_get(pointer["url"], **options) or (b"{}", None)
             manifest = json.loads(content)
             snapshot_id = manifest.get("snapshot_id", "")
-            current = read_publication(runtime)
             if not re.fullmatch(r"[a-f0-9]{32}", snapshot_id) or manifest.get("published_at", "") < current.get("published_at", ""):
                 return
             manifest["etag"] = etag

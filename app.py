@@ -113,6 +113,43 @@ def history(ticker: str):
     return {"ticker": ticker, "rows": rows}
 
 
+
+@app.get("/api/relative-trading")
+def relative_trading(left: str, right: str):
+    """Return two daily close histories from the pinned market publication, or Yahoo for new symbols."""
+    import pandas as pd
+
+    tickers = [left.strip().upper(), right.strip().upper()]
+    if any(not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", ticker) for ticker in tickers):
+        return JSONResponse({"error": "Enter valid stock or ETF symbols."}, status_code=400)
+    histories = {}
+    for ticker in dict.fromkeys(tickers):
+        frame = load_ticker_data(ticker)
+        source = "Market desk history"
+        if frame.empty:
+            try:
+                # Do not modify the shared market publication for an ad-hoc comparison.
+                download = data_manager.yf.download(ticker, period="3y", interval="1d", auto_adjust=True,
+                                                    progress=False, threads=False, timeout=12)
+                frame = data_manager.extract_yahoo_bars(download, ticker)
+                source = "Yahoo Finance (adjusted)"
+            except Exception:
+                return JSONResponse({"error": f"No daily history available for {ticker}."}, status_code=404)
+        if not {"Date", "Close"}.issubset(frame.columns):
+            return JSONResponse({"error": f"No daily close history available for {ticker}."}, status_code=404)
+        frame = frame[["Date", "Close"]].copy()
+        frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce")
+        frame["Close"] = pd.to_numeric(frame["Close"], errors="coerce")
+        frame = frame.dropna().sort_values("Date").drop_duplicates("Date", keep="last")
+        rows = [[date.strftime("%Y-%m-%d"), float(close)] for date, close in frame.itertuples(index=False, name=None)
+                if math.isfinite(float(close)) and close > 0]
+        if len(rows) < 2:
+            return JSONResponse({"error": f"Insufficient daily history for {ticker}."}, status_code=404)
+        histories[ticker] = {"rows": rows[-760:], "source": source}
+    return JSONResponse({"left": tickers[0], "right": tickers[1], "histories": histories},
+                        headers={"Cache-Control": "no-store"})
+
+
 def is_ui_sync_request(request: Request):
     if request.headers.get("x-preview-sync") != "1":
         return False
