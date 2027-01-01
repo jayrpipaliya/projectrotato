@@ -946,8 +946,19 @@ function bindVolatility() {
   });
 }
 
-const opportunitySortLabels={discount:'Lowest IV / HV ratio',inversion:'Most negative term spread',percentile:'Lowest IV vs. RV percentile',
+const opportunitySortLabels={discount:'Lowest IV relative to recent RV',inversion:'Largest drop vs. nearest IV',percentile:'Lowest percentile vs. past RV',
   liquidity:'Highest expiry open interest',score:'Highest screen score'};
+
+function oppGap(value,reference=''){
+  if(!Number.isFinite(value)) return '<span class="muted">Unavailable</span>';
+  const dir=value<0?'lower':value>0?'higher':'equal';
+  const magnitude=Math.abs(value)<.01?'&lt;0.01':Math.abs(value).toFixed(2);
+  const label=value===0?'Even':magnitude+' '+(Math.abs(value)===1?'pt':'pts')+' '+dir;
+  return '<span class="opp-gap" data-dir="'+dir+'">'+label+(reference?' '+reference:'')+'</span>';
+}
+function oppHistory(value) {
+  return Number.isFinite(value)?'Above '+value.toFixed(1)+'% of past RV readings':'History unavailable';
+}
 function opportunityExplanation(o, rank) {
   const components=Object.entries(o.score_components||{}).map(([label,value])=>'<span>'+safe(label)+' <strong>'+signed(value,' pts')+'</strong></span>').join('');
   const age=timestamp=>{
@@ -965,12 +976,16 @@ function opportunityExplanation(o, rank) {
   const catalyst=o.next_earnings
     ? (o.spans_earnings?'Includes earnings on ':'Earnings after this expiry on ')+o.next_earnings
     : o.spans_earnings?'Includes earnings. Exact date unavailable.':'No earnings date in this scan.';
-  return '<div class="research-detail"><p><strong>Displayed rank '+rank+'</strong> · '+safe(opportunitySortLabels[oppsSelection.sort])
-    +' · screen score '+(Number.isFinite(o.edge_score)?o.edge_score.toFixed(1):'—')+'</p>'
+  const relative=Number.isFinite(o.ratio_clean)?(1-o.ratio_clean)*100:NaN;
+  const comparison=!Number.isFinite(relative)?'Unavailable':relative===0?'Equal to recent RV':Math.abs(relative).toFixed(2)+'% '+(relative>0?'below':'above')+' recent RV';
+  return '<div class="research-detail"><p><strong>'+safe(o.ticker)+' &middot; '+safe(o.expiration)+'</strong> &middot; '+safe(opportunitySortLabels[oppsSelection.sort])
+    +' &middot; Screen score '+(Number.isFinite(o.edge_score)?o.edge_score.toFixed(1):'&mdash;')+'</p>'
+    +'<p>Expiry IV '+pct(o.atm_iv)+' vs. recent RV '+pct(o.clean_hv)+' &middot; IV / RV '+ratioLabel(o.ratio_clean)+'&times; ('+comparison+') &middot; 1-year RV '+pct(o.hv_1y)+'</p>'
+    +'<p>Nearest expiry IV '+pct(o.front_iv)+' &middot; '+oppHistory(o.front_iv_vs_rv_percentile??o.front_iv_percentile)+' &middot; Open interest across this entire later expiry: '+contracts(o.total_oi)+'</p>'
     +(o.options_fetched_at?'<p>Options fetched: '+safe(optionFetchTime(o.options_fetched_at))+' · Historical prices through '+safe(o.price_history_as_of)+'</p>':'')
-    +'<p>The score combines the ratio, IV discount, term spread, realized-volatility percentile and expiry open interest. Only the score sort uses their sum. A missing percentile contributes zero points.</p>'
+    +'<p>The score combines IV/RV, the gap to recent RV, the gap to nearest IV, historical context and expiry open interest. Only the score sort uses their sum. A missing percentile contributes zero points.</p>'
     +(components?'<div class="vol-metrics">'+components+'</div>':'<p>Score contributions are unavailable in this saved scan.</p>')
-    +'<p>Front '+safe(o.front_expiration||'—')+' · ATM '+money(o.front_atm_strike)+' · Back '+safe(o.expiration)+' · ATM '+money(o.atm_strike)+'</p>'
+    +'<p>Nearest '+safe(o.front_expiration||'—')+' · ATM '+money(o.front_atm_strike)+' &middot; Later '+safe(o.expiration)+' · ATM '+money(o.atm_strike)+'</p>'
     +quotes+'<p>'+safe(catalyst)+'</p></div>';
 }
 function opportunityMatches(row, regime){
@@ -1007,7 +1022,7 @@ function ratioLabel(ratio){
 
 function opportunitiesPage() {
   const payload = displayScan();
-  const description='Compare each expiry’s ATM implied volatility with recent realized volatility and the front expiry.';
+  const description='Which expirations have lower implied volatility than recent price movement or the nearest expiry?';
   if (!payload || !Array.isArray(payload.opportunities)) {
     const isFailed = backendRequests.get('opportunities')?.status === 'failed';
     if (isFailed) {
@@ -1032,14 +1047,13 @@ function opportunitiesPage() {
   if(!scanTime||Date.now()/1000-scanTime>86400) warnings.push('This scan is over 24 hours old or has no verified timestamp. Refresh before relying on the rankings.');
   const scanFreshness={...payload.freshness,status:!scanTime||Date.now()/1000-scanTime>86400?'stale':payload.freshness?.status||'saved'};
   const coverage=Number.isFinite(payload.scanned_count)&&Number.isFinite(payload.universe_count)?' · Scanned '+payload.scanned_count+' / '+payload.universe_count+' tickers':'';
-  const published=payload.publication?.storage==='vercel_blob'?' · Shared publication':'';
   const missing=Array.isArray(payload.missing_tickers)&&payload.missing_tickers.length?' · Unavailable: '+payload.missing_tickers.join(', '):'';
   const cyclesByTicker=new Map();
   opps.forEach(row=>{
     if(!cyclesByTicker.has(row.ticker)) cyclesByTicker.set(row.ticker,new Set());
     cyclesByTicker.get(row.ticker).add(row.expiration);
   });
-  const frontPercentile = o => o.front_iv_vs_rv_percentile ?? o.front_iv_percentile ?? o.iv_percentile;
+
   const contractPercentile = o => o.contract_iv_vs_rv_percentile;
   if(oppsSelection.ticker!=='All'&&!cyclesByTicker.has(oppsSelection.ticker)) oppsSelection.ticker='All';
   const filtered = opps.filter(o => {
@@ -1071,59 +1085,43 @@ function opportunitiesPage() {
   const macro = cards.macro_term_state?.total_tickers ? cards.macro_term_state : null;
   const crush = cards.peak_iv_crush;
 
-  const tile = (label,val,detail,tone='neutral',attrs='')=>{
-    const link=attrs?' '+attrs+' tabindex="0" role="button"':'';
-    const jump=attrs?'<span class="opp-card-jump" style="font-size:10px;color:var(--muted);display:block;margin-top:5px;">Locate expiry &darr;</span>':'';
-    return '<div class="gamma-kpi vol-kpi'+(attrs?' opp-kpi-clickable':'')+'" data-regime="'+tone+'"'+link+'>'
-      +'<small>'+label+'</small><div class="vol-kpi-value">'+val+'</div><div class="vol-kpi-details">'+detail+'</div>'+jump+'</div>';
+  const highlight=(label,row,comparison,context)=>{
+    const title='<small>'+label+'</small>';
+    if(!row) return '<div class="opp-pick">'+title+'<strong>No match</strong><small>'+context+'</small></div>';
+    return '<button type="button" class="opp-pick opp-kpi-clickable" data-opp-target="contract" data-ticker="'+safe(row.ticker)+'" data-exp="'+safe(row.expiration)+'">'
+      +title+'<strong>'+safe(row.ticker)+' <time>'+safe(row.expiration)+'</time></strong>'
+      +comparison+'<small>'+context+'</small><span class="opp-card-jump">View expiration &darr;</span></button>';
   };
-
-  const kpis = [
-    tile('Calendar screen',
-      cal ? '<strong>'+cal.ticker+' '+cal.expiration+'</strong>' : '—',
-      cal ? '<span class="vol-regime-pill" style="color:var(--green)">'+signed(cal.term_spread,' pp')+' Back − front</span><small>Back '+cal.atm_iv+'% IV · Front '+cal.front_iv+'%</small>' : 'None',
-      'low',
-      cal ? 'data-opp-target="contract" data-ticker="'+cal.ticker+'" data-exp="'+cal.expiration+'"' : ''),
-    tile('1Y+ discount',
-      leap ? '<strong>'+leap.ticker+' '+leap.expiration+'</strong>' : '—',
-      leap ? '<span class="vol-regime-pill" style="color:var(--green)">'+ratioLabel(leap.ratio_clean)+'× Clean HV ('+signed(leap.vrp_clean,' pp')+')</span><small>Expiry ATM IV '+leap.atm_iv+'% vs Realized '+leap.clean_hv+'%</small>' : 'None',
-      'low',
-      leap ? 'data-opp-target="contract" data-ticker="'+leap.ticker+'" data-exp="'+leap.expiration+'"' : ''),
-    tile('Half Past Nine Confluence',
-      conf ? '<strong>'+conf.ticker+' '+conf.expiration+'</strong>' : '—',
-      conf ? '<span class="vol-regime-pill" style="color:var(--iv)">Bias '+biasPoints(conf.bias_score)+' · '+ratioLabel(conf.ratio_clean)+'× HV</span><small>'+conf.bias_label+' Trend · '+signed(conf.term_spread,' pp')+' Back − front</small>' : 'None',
-      'low',
-      conf ? 'data-opp-target="contract" data-ticker="'+conf.ticker+'" data-exp="'+conf.expiration+'"' : ''),
-    tile('Term structure by ticker',
-      macro ? '<strong>'+macro.state_label+'</strong>' : '—',
-      macro ? '<span class="vol-regime-pill" style="color:'+(macro.tone==='cherry'?'var(--red)':'var(--amber)')+'">'+macro.inversion_pct+'% of tickers with front IV above average back IV ('+macro.inverted_count+'/'+macro.total_tickers+')</span><small>Avg front − back '+signed(macro.avg_front_skew,' pp')+' over back tenors</small>' : 'None',
-      macro ? macro.tone : 'neutral',
-      ''),
-    tile('Highest front IV',
-      crush && crush.ticker ? '<strong>'+crush.ticker+' Front Cycle ('+crush.front_dte+'d)</strong>' : '—',
-      crush && crush.ticker ? '<span class="vol-regime-pill" style="color:var(--amber)">'+pct(crush.front_iv)+' front IV</span><small>IV vs. RV percentile '+pct(frontPercentile(crush))+' · Term spread '+signed(crush.term_spread,' pp')+'</small>' : 'None',
-      'high',
-      crush && crush.ticker ? 'data-opp-target="contract" data-ticker="'+crush.ticker+'" data-exp="'+(crush.back_exp||'')+'"' : '')
+  const highlights=[
+    highlight('Later IV below nearest IV',cal,cal?oppGap(cal.term_spread,'vs. nearest IV'):'',
+      cal?pct(cal.atm_iv)+' later vs. '+pct(cal.front_iv)+' nearest ('+cal.front_dte+'d)':'60&ndash;235 days, at least 4 points lower and below recent RV'),
+    highlight('Long-term IV below recent RV',leap,leap?oppGap(leap.vrp_clean,'vs. recent RV'):'',
+      leap?pct(leap.atm_iv)+' IV vs. '+pct(leap.clean_hv)+' recent RV':'Requires 365+ days and IV below recent RV'),
+    highlight('Bullish bias + lower IV',conf,conf?oppGap(conf.vrp_clean,'vs. recent RV'):'',
+      conf?'Bias '+biasPoints(conf.bias_score)+' &middot; '+pct(conf.atm_iv)+' IV vs. '+pct(conf.clean_hv)+' RV':'Bias of +20 or more and IV at least 2% below recent RV')
   ];
-
-  const kpiSection = '<section class="vol-kpis in" aria-label="Opportunities metrics">'+kpis.join('')+'</section>';
+  const context=[];
+  if(macro) context.push('Near-term IV was higher than the average for later expirations in <b>'+macro.inverted_count+' of '+macro.total_tickers+' tickers</b>.');
+  if(crush?.ticker) context.push('Highest near-term IV: <b>'+safe(crush.ticker)+' '+pct(crush.front_iv)+'</b> ('+crush.front_dte+' days).');
+  const kpiSection='<section class="opp-picks in" aria-label="Highlights from the full scan">'+highlights.join('')+'</section>'
+    +(context.length?'<div class="opp-context"><strong>Full scan</strong> '+context.join(' ')+'</div>':'');
 
   const tickers = ['All', ...Array.from(new Set(opps.map(o => o.ticker))).sort()];
 
   const regimes = [
-    ['All', 'All Opportunities'],
-    ['discount', 'Relative Discounts (IV < HV)'],
-    ['inversion', 'Inverted (Back IV < Front IV)'],
-    ['low_vol', 'Expiry percentile ≤ 50'],
-    ['double', 'Half Past Nine Prime']
+    ['All', 'All expiries'],
+    ['discount', 'Below recent RV'],
+    ['inversion', 'Below nearest IV'],
+    ['low_vol', 'Low vs. history (50th percentile or less)'],
+    ['double', 'Below recent RV + low vs. history']
   ];
 
-  const regimeButtons = '<div class="gamma-ranges controls" aria-label="Strategy regime filter">'
+  const regimeButtons = '<div class="gamma-ranges controls" aria-label="Volatility comparison filter">'
     + regimes.map(([code, label]) => '<button type="button" class="opp-regime-btn '+(oppsSelection.regime===code?'active':'')+'" data-regime="'+code+'" style="padding:4px 10px;font-size:12px;cursor:pointer;">'+label+'</button>').join('')
     + '</div>';
 
   const horizons = [
-    ['All', 'All Horizons'],
+    ['All', 'All dates'],
     ['3M', '60–125 days'],
     ['6M', '126–235 days'],
     ['LONG', '236–364 days'],
@@ -1135,15 +1133,15 @@ function opportunitiesPage() {
     + '</div>';
 
   const sortSelect = '<label>Sort by <select id="opp-sort">'
-    + '<option value="discount" '+(oppsSelection.sort==='discount'?'selected':'')+'>Deepest Vol Discount (Lowest IV/HV)</option>'
-    + '<option value="inversion" '+(oppsSelection.sort==='inversion'?'selected':'')+'>Deepest Term Inversion (Lowest Back - Front IV)</option>'
-    + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest IV vs. RV Percentile</option>'
+    + '<option value="discount" '+(oppsSelection.sort==='discount'?'selected':'')+'>Lowest IV relative to recent RV</option>'
+    + '<option value="inversion" '+(oppsSelection.sort==='inversion'?'selected':'')+'>Largest drop vs. nearest IV</option>'
+    + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest percentile vs. past RV</option>'
     + '<option value="liquidity" '+(oppsSelection.sort==='liquidity'?'selected':'')+'>Highest expiry open interest</option>'
-    + '<option value="score" '+(oppsSelection.sort==='score'?'selected':'')+'>Highest Screen Score</option>'
+    + '<option value="score" '+(oppsSelection.sort==='score'?'selected':'')+'>Highest screen score</option>'
     + '</select></label>';
 
-  const tickerSelect = '<label>Underlying <select id="opp-ticker">'
-    + tickers.map(t => '<option value="'+t+'" '+(oppsSelection.ticker===t?'selected':'')+'>'+(t==='All'?'All Underlyings':t)+'</option>').join('')
+  const tickerSelect = '<label>Ticker <select id="opp-ticker">'
+    + tickers.map(t => '<option value="'+t+'" '+(oppsSelection.ticker===t?'selected':'')+'>'+(t==='All'?'All tickers':t)+'</option>').join('')
     + '</select></label>';
 
   const groupedByTicker = new Map();
@@ -1154,60 +1152,34 @@ function opportunitiesPage() {
 
   const toolbar = '<div class="vol-toolbar controls" style="margin-bottom:12px;display:flex;flex-direction:column;align-items:flex-start;gap:10px;">'
     + '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">'
-    + '<span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">Strategy Regime:</span>'
+    + '<span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">Show</span>'
     + regimeButtons
     + '</div>'
     + '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">'
-    + '<span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">Horizon:</span>'
+    + '<span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;">Time to expiry</span>'
     + horizonButtons
     + tickerSelect
     + sortSelect
-    + '<button id="opps-refresh">Refresh Scan</button>'
-    + '<span class="muted" style="margin-left:auto;font-size:12px;">'+safe(freshnessLabel(scanFreshness,payload.scan_date)+published+coverage+missing)+' · Showing '+groupedByTicker.size+' tickers ('+filtered.length+' contracts)</span>'
+    + '<button id="opps-refresh">Refresh scan</button>'
+    + '<span class="muted" style="font-size:12px;">'+safe(freshnessLabel(scanFreshness,payload.scan_date)+coverage+missing)+' &middot; '+filtered.length+(filtered.length===1?' expiration':' expirations')+' across '+groupedByTicker.size+(groupedByTicker.size===1?' ticker':' tickers')+'</span>'
     + '</div>'
     + '</div>';
 
-  const renderOpportunityRow = (o, rankIndex, { contracts = [o], isSubRow = false, isSelectedExp = false, isExpanded = false } = {}) => {
-    const vrpColor = o.vrp_clean < 0 ? 'var(--green)' : 'var(--red)';
-    const ratioColor = o.ratio_clean <= 0.88 ? 'var(--green)' : o.ratio_clean < 1.0 ? 'var(--iv)' : o.ratio_clean <= 1.05 ? 'var(--amber)' : 'var(--muted)';
-    const discPct = (1 - o.ratio_clean) * 100;
-    const magnitude = Math.abs(discPct)<.01?'&lt;0.01':Math.abs(discPct).toFixed(2);
-    const badgeText = discPct===0?'At par':magnitude+(discPct>0?'% Discount':'% Premium');
-    const badgeBg = discPct===0?'transparent':discPct > 0 ? 'rgb(var(--positive-rgb) / 0.14)' : 'rgb(var(--negative-rgb) / 0.14)';
-    const badgeCol = discPct===0?'var(--muted)':discPct > 0 ? 'var(--green)' : 'var(--red)';
-
-    const tenorBadgeBg = o.horizon_code==='LEAP' ? 'rgba(192, 132, 252, 0.15)' : o.horizon_code==='6M' ? 'color-mix(in srgb,var(--iv) 15%,transparent)' : 'color-mix(in srgb,var(--amber) 15%,transparent)';
-    const tenorBadgeCol = o.horizon_code==='LEAP' ? '#c084fc' : o.horizon_code==='6M' ? 'var(--iv)' : 'var(--amber)';
-
-    const termSpreadVal = o.term_spread != null ? o.term_spread : (o.front_iv != null ? Math.round((o.atm_iv - o.front_iv)*10)/10 : null);
-    const isInverted = Number.isFinite(termSpreadVal) && termSpreadVal < 0;
-    const termBadgeText = termSpreadVal != null ? (termSpreadVal===0?'Flat':isInverted ? signed(termSpreadVal, ' pp') + ' (Inverted)' : signed(termSpreadVal, ' pp') + ' (Upward)') : '—';
-    const termBadgeBg = isInverted ? 'rgb(var(--positive-rgb) / 0.14)' : 'color-mix(in srgb,var(--muted) 12%,transparent)';
-    const termBadgeCol = isInverted ? 'var(--green)' : 'var(--muted)';
-
-    const percentileDetail = {
-      low_vol:'Expiry IV at or below the 50th realized-vol percentile',
-      double_edge:'IV below recent realized volatility and expiry IV at or below the 50th RV percentile'
-    }[o.opportunity_type];
-    const typeBadge = o.opportunity_type==='low_vol'?'Expiry percentile ≤ 50':
-      o.opportunity_type==='double_edge'?'Half Past Nine Prime':
-      o.type_badge || (o.ratio_clean < 1.0 ? 'Relative Discount' : 'Fair Value');
-    const typeBadgeBg = o.opportunity_type === 'double_edge' ? 'rgb(var(--positive-rgb) / 0.18)' :
-                         o.opportunity_type === 'relative_discount' ? 'color-mix(in srgb,var(--iv) 15%,transparent)' :
-                         o.opportunity_type === 'low_vol' ? 'rgba(192, 132, 252, 0.15)' : 'color-mix(in srgb,var(--amber) 15%,transparent)';
-    const typeBadgeCol = o.opportunity_type === 'double_edge' ? 'var(--green)' :
-                          o.opportunity_type === 'relative_discount' ? 'var(--iv)' :
-                          o.opportunity_type === 'low_vol' ? '#c084fc' : 'var(--amber)';
-
+  const renderOpportunityRow = (o, rankIndex, { contracts: expiries = [o], isSubRow = false, isSelectedExp = false, isExpanded = false } = {}) => {
+    const extra={
+      liquidity:'Open interest '+contracts(o.total_oi),
+      score:'Score '+(Number.isFinite(o.edge_score)?o.edge_score.toFixed(1):'&mdash;')
+    }[oppsSelection.sort];
+    const history=contractPercentile(o);
     const tickerCell = isSubRow
-      ? '↳ '+safe(o.expiration)
-      : safe(o.ticker)+(contracts.length>1
-          ? '<br><button type="button" class="opp-expand-btn" data-opp-expand="'+safe(o.ticker)+'" aria-expanded="'+isExpanded+'" title="Show or hide other matching expiries for '+safe(o.ticker)+'">'+contracts.length+' expiries '+(isExpanded?'▴':'▾')+'</button>'
+      ? '&rdsh; '+safe(o.ticker)
+      : safe(o.ticker)+(expiries.length>1
+          ? '<br><button type="button" class="opp-expand-btn" data-opp-expand="'+safe(o.ticker)+'" aria-expanded="'+isExpanded+'" title="Show or hide other matching expiries for '+safe(o.ticker)+'">'+expiries.length+' expiries '+(isExpanded?'▴':'▾')+'</button>'
           : '');
 
     let expCell = o.expiration+' <small style="color:var(--muted)">('+o.dte+'d)</small>';
-    if (!isSubRow && contracts.length > 1) {
-      const byExpiry = [...contracts].sort((a,b) => a.expiration.localeCompare(b.expiration));
+    if (!isSubRow && expiries.length > 1) {
+      const byExpiry = [...expiries].sort((a,b) => a.expiration.localeCompare(b.expiration));
       expCell = '<select class="opp-exp-select" data-ticker="'+safe(o.ticker)+'" aria-label="Select expiration for '+safe(o.ticker)+'">'
         + byExpiry.map(c => '<option value="'+safe(c.expiration)+'" '+(c.expiration===o.expiration?'selected':'')+'>'+safe(c.expiration)+' ('+c.dte+'d)</option>').join('')
         + '</select>';
@@ -1217,22 +1189,15 @@ function opportunitiesPage() {
     const rowClass = isSubRow ? ' class="opp-exp-matrix-row'+(isSelectedExp?' is-selected-exp':'')+'"' : '';
 
     return '<tr id="'+safe(rowId)+'"'+rowClass+' data-ticker="'+safe(o.ticker)+'" data-exp="'+safe(o.expiration)+'">'
-      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+tickerCell+'</td>'
-      + '<td style="text-align:right;">'+money(o.spot_price)+'</td>'
-      + '<td style="text-align:center;"><span style="background:'+tenorBadgeBg+';color:'+tenorBadgeCol+';font-size:10px;padding:2px 6px;border-radius:4px;font-weight:600;">'+o.horizon+'</span></td>'
-      + '<td style="text-align:center;font-weight:600;">'+expCell+'</td>'
-      + '<td style="text-align:right;font-weight:700;color:var(--text);font-size:13px;">'+pct(o.atm_iv)+'</td>'
-      + '<td style="text-align:center;">'+(o.front_iv != null ? pct(o.front_iv) : '—')+(o.front_dte != null ? ' <small style="color:var(--muted)">('+o.front_dte+'d)</small>' : '')+'<br><span style="background:'+termBadgeBg+';color:'+termBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;">'+termBadgeText+'</span></td>'
-      + '<td style="text-align:right;">'+pct(o.clean_hv)+'<br><small style="color:var(--muted)">1Y: '+pct(o.hv_1y)+'</small></td>'
-      + '<td style="text-align:right;font-weight:700;color:'+vrpColor+';">'+signed(o.vrp_clean,' pp')+'</td>'
-      + '<td style="text-align:center;"><strong style="color:'+ratioColor+';">'+ratioLabel(o.ratio_clean)+'×</strong><br><span style="background:'+badgeBg+';color:'+badgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;">'+badgeText+'</span></td>'
-      + '<td style="text-align:center;"><strong class="vol-regime-text">'+pct(contractPercentile(o))+'</strong><br><small style="color:var(--muted)">Front '+pct(frontPercentile(o))+'</small></td>'
-      + '<td style="text-align:left;font-size:11px;max-width:190px;white-space:normal;color:var(--text);"><span style="background:'+typeBadgeBg+';color:'+typeBadgeCol+';font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600;display:inline-block;margin-bottom:3px;">'+safe(typeBadge)+'</span><br><span style="color:var(--green);font-weight:600;">'+safe(percentileDetail||o.recommended_strategy)+'</span></td>'
-      + '<td style="text-align:right;font-family:var(--mono);">'+contractsFormat(o.total_oi)+'</td>'
-      + '<td><button type="button" data-opp-explain="'+rankIndex+'" aria-expanded="false" aria-label="Why '+safe(o.ticker)+' ranked">Explain</button></td>'
+      + '<td style="font-weight:700;color:var(--text);text-align:left;">'+tickerCell+'<small>'+money(o.spot_price)+'</small></td>'
+      + '<td>'+expCell+'</td>'
+      + '<td><strong>'+pct(o.atm_iv)+'</strong>'+(extra?'<small>'+extra+'</small>':'')+'</td>'
+      + '<td>'+oppGap(o.vrp_clean)+'<small>Recent RV '+pct(o.clean_hv)+'</small></td>'
+      + '<td>'+oppGap(o.term_spread)+'<small>Nearest IV '+pct(o.front_iv)+(Number.isFinite(o.front_dte)?' ('+o.front_dte+'d)':'')+'</small></td>'
+      + '<td>'+(Number.isFinite(history)?'Above '+history.toFixed(1)+'%<small>of past RV readings</small>':'Unavailable')+'</td>'
+      + '<td><button type="button" data-opp-explain="'+rankIndex+'" aria-expanded="false" aria-label="Details for '+safe(o.ticker)+' '+safe(o.expiration)+'">Details</button></td>'
       + '</tr>';
   };
-  const contractsFormat = contracts;
 
   let rankCounter = 0;
   const order=new Map(filtered.map((row,index)=>[row,index]));
@@ -1255,40 +1220,26 @@ function opportunitiesPage() {
     return html;
   }).join('');
 
-  const tableHeaders = [
-    '<th scope="col" style="text-align:left;">Ticker</th>',
-    '<th scope="col" style="text-align:right;">Spot</th>',
-    '<th scope="col" style="text-align:center;">Horizon</th>',
-    '<th scope="col" style="text-align:center;">Expiry (DTE)</th>',
-    '<th scope="col" style="text-align:right;">Expiry ATM IV</th>',
-    '<th scope="col" style="text-align:center;">Front IV &amp; back − front</th>',
-    '<th scope="col" style="text-align:right;">30-session clean HV</th>',
-    '<th scope="col" style="text-align:right;">IV − HV (pp)</th>',
-    '<th scope="col" style="text-align:center;">IV / HV</th>',
-    '<th scope="col" style="text-align:center;">IV vs. RV percentile</th>',
-    '<th scope="col" style="text-align:left;">Screen result</th>',
-    '<th scope="col" style="text-align:right;">Expiry OI</th>',
-    '<th scope="col">Details</th>'
-  ].join('');
-
+  const tableHeaders = ['Ticker / spot','Expiry (days)','Expiry IV','IV vs. recent RV','IV vs. nearest expiry','IV vs. history','Details']
+    .map(label=>'<th scope="col">'+label+'</th>').join('');
+  const guide='<div class="opp-guide"><span><b>IV</b> is volatility implied by options near the stock price. <b>Recent RV</b> measures price movement over 30 trading sessions.</span>'
+    +'<span class="opp-legend"><span data-dir="lower">Lower</span><span data-dir="higher">Higher</span> &middot; Gaps in percentage points</span></div>';
+  const criteria='<details class="opp-help"><summary>How the scan works</summary>'
+    +'<p>Each row compares one expiration with the nearest available expiry and with recent realized volatility (RV). Both use annualized percentages. A 2-year option and 30 days of past returns cover very different periods. A lower IV alone does not establish that an option is underpriced.</p>'
+    +'<p><b>Recent movement.</b> The scan limits extreme daily returns before measuring 30-session RV. The default sort divides expiry IV by recent RV. A lower ratio ranks first. Expand a ticker to see its other matching expirations.</p>'
+    +'<p><b>History.</b> The historical percentage shows how often 21-session RV fell below the selected IV over up to 252 readings. It measures past realized volatility. The combined filter requires IV below recent RV and a historical percentile of 50 or less.</p>'
+    +'<p><b>Scan highlights.</b> The first card selects the lowest IV/RV ratio among 60&ndash;235 day expirations below recent RV and at least 4 points below nearest IV. The second selects the lowest ratio among expirations at least 365 days out and below recent RV. The third selects the highest bias score of +20 or more with IV/RV at most 0.98.</p>'
+    +'<p><b>Coverage.</b> The scan includes later expirations at least 60 days away with at least 50 open contracts across the expiry. Strikes near the stock price can differ. Open Details for quotes and earnings when available. Prices and days remaining reflect the scan time and quotes may be delayed.</p></details>';
   const tableCard = card(
     'Relative Volatility',
     'Expiration comparisons',
-    toolbar
+    guide+toolbar
     + '<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Opportunities table" style="max-height:550px;">'
     + '<table class="gamma-table vol-matrix opp-matrix">'
     + '<thead><tr>' + tableHeaders + '</tr></thead>'
-    + '<tbody>' + (rows || '<tr><td colspan="13" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
+    + '<tbody>' + (rows || '<tr><td colspan="7" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
     + '</table></div>'
-    + '<div class="vol-chart-hint" style="margin-top:12px;line-height:1.5;">'
-    + '<b>How to read the comparisons</b><br>'
-    + 'An IV/HV ratio below 1 means the expiry’s IV is below the 30-session clean realized-vol estimate. A negative term spread means back-expiry IV is below front-expiry IV.<br>'
-    + 'Prime requires an IV/HV ratio below 1 and an expiry IV vs. RV percentile ≤50. The calendar screen requires a discounted 60–235 day expiry with back IV at least 4 points below front IV. The two ATM strikes can differ.<br>'
-    + 'A calendar comparison may use different ATM strikes. The 1Y+ card requires IV below clean HV and 365 days or more. Confluence requires a bias score ≥20 and IV/HV ≤0.98.<br>'
-    + 'OI totals cover the expiry. Check the ATM quotes in Explain. Snapshot DTE and prices are as of the scan and quotes may be delayed.<br>'
-    + 'A curve counts as inverted in the summary when front IV exceeds the average IV of the eligible later expiries for that ticker. The table compares each expiry separately.<br>'
-    + 'The IV vs. RV percentile is the share of up to 252 observations of 21-session realized volatility that were below the displayed IV.'
-    + '</div>',
+    + criteria,
     '',
     'wide in'
   );
@@ -1392,13 +1343,6 @@ function bindOpportunities() {
             row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }
         }, 50);
-      }
-    });
-
-    kpi.addEventListener('keydown', e => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        kpi.click();
       }
     });
   });

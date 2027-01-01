@@ -682,3 +682,31 @@ dialog,.tooltip{background:var(--control)}
 .relative-method,.relative-empty{font:11px/1.6 var(--mono);color:var(--muted);margin:12px 0 0}
 @media(max-width:850px){.relative-pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.relative-metrics{grid-column:1/-1;grid-row:2}.relative-trends{grid-template-columns:1fr}}
 @media(max-width:520px){.relative-leg,.relative-metrics{padding:10px}.relative-ratio-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.relative-leg-price{font-size:20px}.relative-stat-table th,.relative-stat-table td{padding:8px 3px}.relative-toolbar{gap:8px}}
+
+/* Opportunities: color describes the direction of a comparison. */
+.opp-picks,.opp-context,.opp-guide,.opp-matrix{--opp-lower:#6edccc;--opp-higher:#ffb47c}
+:root[data-theme="light"] :is(.opp-picks,.opp-guide,.opp-matrix){--opp-lower:#006c62;--opp-higher:#984200}
+.opp-picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.opp-pick{display:grid;justify-items:start;gap:6px;min-width:0;text-align:left;background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:14px 16px;color:var(--text);font-size:13px;line-height:1.4;font-family:inherit}
+.opp-pick small{font:12px/1.5 var(--mono);color:var(--muted);white-space:normal}
+.opp-pick strong{font-size:21px;letter-spacing:-.03em}
+.opp-pick time{font:13px var(--mono);letter-spacing:0}
+.opp-card-jump{color:var(--amber);margin-top:2px;font:11px var(--mono)}
+.opp-gap{font-weight:600;font-variant-numeric:tabular-nums}
+:is(.opp-picks,.opp-guide,.opp-matrix) [data-dir="lower"]{color:var(--opp-lower)}
+:is(.opp-picks,.opp-guide,.opp-matrix) [data-dir="higher"]{color:var(--opp-higher)}
+.opp-context,.opp-guide,.opp-help{font-size:13px;line-height:1.55;color:var(--muted)}
+.opp-context{margin:10px 0 14px}
+.opp-context strong,.opp-guide b,.opp-help b,.opp-context b{color:var(--text)}
+.opp-context strong{margin-right:10px}
+.opp-guide{display:flex;justify-content:space-between;gap:8px 18px;flex-wrap:wrap;margin-bottom:15px}
+.opp-legend span{font-weight:600;margin-right:8px}
+.opp-matrix.gamma-table th,.opp-matrix.gamma-table td{padding:10px 9px;font-size:12px;text-align:right}
+.opp-matrix.gamma-table :is(th,td):is(:first-child,:nth-child(2)){text-align:left}
+.opp-matrix.gamma-table td small{display:block;color:var(--muted);font:11px/1.45 var(--mono);margin-top:3px}
+.opp-matrix.gamma-table td strong{color:var(--text);font-size:14px}
+.opp-matrix.gamma-table td:has(.research-detail){white-space:normal;text-align:left}
+.opp-help{margin-top:14px}
+.opp-help summary{cursor:pointer;color:var(--text);font-weight:600}
+.opp-help p{max-width:95ch;margin:9px 0}
+@media(max-width:850px){.opp-picks{grid-template-columns:1fr}.opp-pick{gap:3px;padding:11px 14px}}
