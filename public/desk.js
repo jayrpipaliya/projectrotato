@@ -358,17 +358,17 @@ function volBaseline(snapshot) {
   return {clean,annual,implied,ivStats,spread:comparison.spread_pp,ratio:comparison.ratio,
     iv30:comparison.iv_30d,historyDate:comparison.history_date};
 }
-function ivRegime(n) {
-  const regimes={
-    cherry:['IV above most realized-vol observations','high'],
-    amber:['IV above the realized-vol median','above'],
-    mint:['IV below most realized-vol observations','low'],
-    sky:['IV below the realized-vol median','below'],
-    slate:['IV near the realized-vol median','neutral']
-  };
-  const style=!Number.isFinite(n)?'':n>=80?'cherry':n>=60?'amber':n<=20?'mint':n<=40?'sky':'slate';
-  const [label,tone]=regimes[style]||['IV comparison unavailable','neutral'];
-  return {label,tone};
+function ivComparisonTile(tile,iv30,stats) {
+  const rv=stats.latest_rv_21d;
+  const available=Number.isFinite(iv30)&&Number.isFinite(rv);
+  const gap=available?Math.round(iv30*100)-Math.round(rv*100):null;
+  const heading=!available?'Unavailable':gap===0?'IV matches RV':gap<0?'IV is lower':'IV is higher';
+  const difference=gap?'<small>by '+(Math.abs(gap)/100).toFixed(2)+' percentage points</small>':'';
+  const percentile=stats.iv_vs_rv_percentile;
+  const history=Number.isFinite(iv30)&&Number.isFinite(percentile)&&stats.rv_sample_count>0
+    ?'<small>30D IV exceeds '+percentile.toFixed(1)+'% of the last '+stats.rv_sample_count+' RV readings.</small>':'';
+  return tile('30D IV vs. recent volatility','<strong class="vol-regime-text">'+heading+'</strong>'+difference,
+    '<small>30-day implied volatility (IV) '+pct(iv30)+'</small><small>21-session realized volatility (RV) '+pct(rv)+'</small>'+history);
 }
 function frontIvDetails(front) {
   if(!front) return '<small>Front expiry unavailable</small>';
@@ -384,19 +384,12 @@ function frontIvDetails(front) {
 }
 function volKpis(snapshot, baseline) {
   const {clean,implied,ivStats,spread,ratio,iv30,historyDate}=baseline;
-  const percentile=ivStats.iv_vs_rv_percentile??ivStats.iv_percentile;
-  const regime=ivRegime(percentile);
-  const low=ivStats.rv_lookback_low??ivStats.iv_52w_low, high=ivStats.rv_lookback_high??ivStats.iv_52w_high;
-  const range=Number.isFinite(low)&&Number.isFinite(high)?'Historical RV range '+pct(low)+' – '+pct(high):'';
-  const sample=Number.isFinite(ivStats.rv_sample_count)?' · '+ivStats.rv_sample_count+' observations':' · up to 252 observations';
   const term=snapshot?.term_regime;
   const termTone=term?.style==='mint'?'low':term?.style==='cherry'?'high':'neutral';
   const tile=(label,value,detail,tone='neutral')=>'<div class="gamma-kpi vol-kpi" data-regime="'+tone+'"><small>'+label+'</small><div class="vol-kpi-value">'+value+'</div><div class="vol-kpi-details">'+detail+'</div></div>';
   const tiles=[
     tile('Spot price','<strong>'+money(snapshot?.spot_price??priceRows().at(-1)[4])+'</strong>','<small>'+state.symbol+' · '+(snapshot?'Options response':'Saved close')+'</small>'),
-    tile('30D IV vs. 21-session RV','<strong class="vol-regime-text">'+(Number.isFinite(percentile)?pct(percentile):'Unavailable')+'</strong><small>Percentile vs. historical RV</small>',
-      '<span class="vol-regime-pill">'+safe(regime.label)+'</span><small>30D IV '+pct(iv30)+' &middot; 21-session RV '+pct(ivStats.latest_rv_21d)+'</small>'
-      +'<small>RV history'+sample+'</small>'+(range?'<small>'+range+'</small>':''),regime.tone),
+    ivComparisonTile(tile,iv30,ivStats),
     tile(snapshot?'Front ATM IV':'Saved implied volatility','<strong>'+pct(implied)+'</strong>',snapshot?frontIvDetails(snapshot.chains[0]):'<small>'+safe(latest()?.date||'No IV snapshot')+'</small>'),
     tile('30D IV − 30-session clean HV','<strong>'+signed(spread,' pp')+'</strong><small>30 calendar days IV '+pct(iv30)+'</small>',
       '<small>Trailing clean HV '+pct(clean)+(historyDate?' through '+safe(historyDate):'')+'</small><small>30D IV / clean HV '+formatFactor(ratio)+'</small>'),
