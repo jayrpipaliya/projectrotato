@@ -686,7 +686,7 @@ dialog,.tooltip{background:var(--control)}
 /* Opportunities: color describes the direction of a comparison. */
 .opp-picks,.opp-context,.opp-guide,.opp-matrix{--opp-lower:#6edccc;--opp-higher:#ffb47c}
 :root[data-theme="light"] :is(.opp-picks,.opp-guide,.opp-matrix){--opp-lower:#006c62;--opp-higher:#984200}
-.opp-picks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:14px;gap:12px}
+.opp-picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .opp-pick{display:grid;justify-items:start;gap:6px;min-width:0;text-align:left;background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:14px 16px;color:var(--text);font-size:13px;line-height:1.4;font-family:inherit}
 .opp-pick small{font:12px/1.5 var(--mono);color:var(--muted);white-space:normal}
 .opp-pick strong{font-size:21px;letter-spacing:-.03em}

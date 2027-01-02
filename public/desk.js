@@ -946,7 +946,7 @@ function bindVolatility() {
   });
 }
 
-const opportunitySortLabels={discount:'Lowest IV relative to recent RV',percentile:'Lowest percentile vs. past RV',
+const opportunitySortLabels={discount:'Lowest IV relative to recent RV',inversion:'Largest drop vs. nearest IV',percentile:'Lowest percentile vs. past RV',
   liquidity:'Highest expiry open interest',score:'Highest screen score'};
 
 function oppGap(iv,baseline,reference=''){
@@ -982,16 +982,18 @@ function opportunityExplanation(o, rank) {
   return '<div class="research-detail"><p><strong>'+safe(o.ticker)+' &middot; '+safe(o.expiration)+'</strong> &middot; '+safe(opportunitySortLabels[oppsSelection.sort])
     +' &middot; Screen score '+(Number.isFinite(o.edge_score)?o.edge_score.toFixed(1):'&mdash;')+'</p>'
     +'<p>Expiry IV '+pct(o.atm_iv)+' vs. recent RV '+pct(o.clean_hv)+' &middot; IV / RV '+ratioLabel(o.ratio_clean)+'&times; ('+comparison+') &middot; 1-year RV '+pct(o.hv_1y)+'</p>'
-    +'<p>Expiration '+safe(o.expiration)+' &middot; ATM strike '+money(o.atm_strike)+' &middot; Open interest across the expiry: '+contracts(o.total_oi)+'</p>'
+    +'<p>Nearest expiry IV '+pct(o.front_iv)+' &middot; '+oppHistory(o.front_iv_vs_rv_percentile??o.front_iv_percentile)+' &middot; Open interest across this entire later expiry: '+contracts(o.total_oi)+'</p>'
     +(o.options_fetched_at?'<p>Options fetched: '+safe(optionFetchTime(o.options_fetched_at))+' · Historical prices through '+safe(o.price_history_as_of)+'</p>':'')
-    +'<p>The score combines IV/RV, the gap to recent RV, the difference between expirations, historical context and expiry open interest. Only the score sort uses their sum. A missing percentile contributes zero points.</p>'
+    +'<p>The score combines IV/RV, the gap to recent RV, the gap to nearest IV, historical context and expiry open interest. Only the score sort uses their sum. A missing percentile contributes zero points.</p>'
     +(components?'<div class="vol-metrics">'+components+'</div>':'<p>Score contributions are unavailable in this saved scan.</p>')
+    +'<p>Nearest '+safe(o.front_expiration||'—')+' · ATM '+money(o.front_atm_strike)+' &middot; Later '+safe(o.expiration)+' · ATM '+money(o.atm_strike)+'</p>'
     +quotes+'<p>'+safe(catalyst)+'</p></div>';
 }
 function opportunityMatches(row, regime){
   const percentile=row.contract_iv_vs_rv_percentile;
   const low=Number.isFinite(percentile)&&percentile>=0&&percentile<=50;
   if(regime==='discount') return row.ratio_clean<1;
+  if(regime==='inversion') return row.term_spread<0;
   if(regime==='low_vol') return low;
   if(regime==='double') return row.ratio_clean<1&&low;
   return true;
@@ -1021,7 +1023,7 @@ function ratioLabel(ratio){
 
 function opportunitiesPage() {
   const payload = displayScan();
-  const description='Which expirations have lower implied volatility than recent price movement?';
+  const description='Which expirations have lower implied volatility than recent price movement or the nearest expiry?';
   if (!payload || !Array.isArray(payload.opportunities)) {
     const isFailed = backendRequests.get('opportunities')?.status === 'failed';
     if (isFailed) {
@@ -1063,6 +1065,8 @@ function opportunitiesPage() {
 
   if (oppsSelection.sort === 'discount') {
     filtered.sort((a,b) => a.ratio_clean - b.ratio_clean || a.vrp_clean - b.vrp_clean);
+  } else if (oppsSelection.sort === 'inversion') {
+    filtered.sort((a,b) => (a.term_spread != null ? a.term_spread : 0) - (b.term_spread != null ? b.term_spread : 0) || a.ratio_clean - b.ratio_clean);
   } else if (oppsSelection.sort === 'percentile') {
     filtered.sort((a,b) => {
       const aIvp = contractPercentile(a) ?? Infinity;
@@ -1076,8 +1080,11 @@ function opportunitiesPage() {
   }
 
   const cards = payload.rules_version===2 ? payload.actionable_cards||{} : {};
+  const cal = cards.prime_calendar;
   const leap = cards.prime_leap;
   const conf = cards.prime_confluence;
+  const macro = cards.macro_term_state?.total_tickers ? cards.macro_term_state : null;
+  const crush = cards.peak_iv_crush;
 
   const highlight=(label,row,comparison,context)=>{
     const title='<small>'+label+'</small>';
@@ -1087,18 +1094,25 @@ function opportunitiesPage() {
       +comparison+'<small>'+context+'</small><span class="opp-card-jump">View expiration &darr;</span></button>';
   };
   const highlights=[
+    highlight('Later IV below nearest IV',cal,cal?oppGap(cal.atm_iv,cal.front_iv,'vs. nearest IV'):'',
+      cal?pct(cal.atm_iv)+' later vs. '+pct(cal.front_iv)+' nearest ('+cal.front_dte+'d)':'60&ndash;235 days, at least 4 points lower and below recent RV'),
     highlight('Long-term IV below recent RV',leap,leap?oppGap(leap.atm_iv,leap.clean_hv,'vs. recent RV'):'',
       leap?pct(leap.atm_iv)+' IV vs. '+pct(leap.clean_hv)+' recent RV':'Requires 365+ days and IV below recent RV'),
     highlight('Bullish bias + lower IV',conf,conf?oppGap(conf.atm_iv,conf.clean_hv,'vs. recent RV'):'',
       conf?'Bias '+biasPoints(conf.bias_score)+' &middot; '+pct(conf.atm_iv)+' IV vs. '+pct(conf.clean_hv)+' RV':'Bias of +20 or more and IV at least 2% below recent RV')
   ];
-  const kpiSection='<section class="opp-picks in" aria-label="Highlights from the full scan">'+highlights.join('')+'</section>';
+  const context=[];
+  if(macro) context.push('Near-term IV was higher than the average for later expirations in <b>'+macro.inverted_count+' of '+macro.total_tickers+' tickers</b>.');
+  if(crush?.ticker) context.push('Highest near-term IV: <b>'+safe(crush.ticker)+' '+pct(crush.front_iv)+'</b> ('+crush.front_dte+' days).');
+  const kpiSection='<section class="opp-picks in" aria-label="Highlights from the full scan">'+highlights.join('')+'</section>'
+    +(context.length?'<div class="opp-context"><strong>Full scan</strong> '+context.join(' ')+'</div>':'');
 
   const tickers = ['All', ...Array.from(new Set(opps.map(o => o.ticker))).sort()];
 
   const regimes = [
     ['All', 'All expiries'],
     ['discount', 'Below recent RV'],
+    ['inversion', 'Below nearest IV'],
     ['low_vol', 'Low vs. history (50th percentile or less)'],
     ['double', 'Below recent RV + low vs. history']
   ];
@@ -1121,6 +1135,7 @@ function opportunitiesPage() {
 
   const sortSelect = '<label>Sort by <select id="opp-sort">'
     + '<option value="discount" '+(oppsSelection.sort==='discount'?'selected':'')+'>Lowest IV relative to recent RV</option>'
+    + '<option value="inversion" '+(oppsSelection.sort==='inversion'?'selected':'')+'>Largest drop vs. nearest IV</option>'
     + '<option value="percentile" '+(oppsSelection.sort==='percentile'?'selected':'')+'>Lowest percentile vs. past RV</option>'
     + '<option value="liquidity" '+(oppsSelection.sort==='liquidity'?'selected':'')+'>Highest expiry open interest</option>'
     + '<option value="score" '+(oppsSelection.sort==='score'?'selected':'')+'>Highest screen score</option>'
@@ -1179,6 +1194,7 @@ function opportunitiesPage() {
       + '<td>'+expCell+'</td>'
       + '<td><strong>'+pct(o.atm_iv)+'</strong>'+(extra?'<small>'+extra+'</small>':'')+'</td>'
       + '<td>'+oppGap(o.atm_iv,o.clean_hv)+'<small>Recent RV '+pct(o.clean_hv)+'</small></td>'
+      + '<td>'+oppGap(o.atm_iv,o.front_iv)+'<small>Nearest IV '+pct(o.front_iv)+(Number.isFinite(o.front_dte)?' ('+o.front_dte+'d)':'')+'</small></td>'
       + '<td>'+(Number.isFinite(history)?'Above '+history.toFixed(1)+'%<small>of past RV readings</small>':'Unavailable')+'</td>'
       + '<td><button type="button" data-opp-explain="'+rankIndex+'" aria-expanded="false" aria-label="Details for '+safe(o.ticker)+' '+safe(o.expiration)+'">Details</button></td>'
       + '</tr>';
@@ -1205,15 +1221,15 @@ function opportunitiesPage() {
     return html;
   }).join('');
 
-  const tableHeaders = ['Ticker / spot','Expiry (days)','Expiry IV','IV vs. recent RV','IV vs. history','Details']
+  const tableHeaders = ['Ticker / spot','Expiry (days)','Expiry IV','IV vs. recent RV','IV vs. nearest expiry','IV vs. history','Details']
     .map(label=>'<th scope="col">'+label+'</th>').join('');
   const guide='<div class="opp-guide"><span><b>IV</b> is volatility implied by options near the stock price. <b>Recent RV</b> measures price movement over 30 trading sessions.</span>'
-    +'<span class="opp-legend"><span data-dir="lower">Lower</span><span data-dir="higher">Higher</span> &middot; Compared with recent RV</span></div>';
+    +'<span class="opp-legend"><span data-dir="lower">Lower</span><span data-dir="higher">Higher</span> &middot; Relative to each benchmark</span></div>';
   const criteria='<details class="opp-help"><summary>How the scan works</summary>'
-    +'<p>Each row compares implied volatility for one expiration with recent realized volatility (RV). Both use annualized percentages. A 2-year option and 30 days of past returns cover very different periods. A lower IV alone does not establish that an option is underpriced.</p>'
+    +'<p>Each row compares one expiration with the nearest available expiry and with recent realized volatility (RV). Both use annualized percentages. A 2-year option and 30 days of past returns cover very different periods. A lower IV alone does not establish that an option is underpriced.</p>'
     +'<p><b>Recent movement.</b> The scan limits extreme daily returns before measuring 30-session RV. For example, 15% IV is 25% lower than 20% RV. The default sort divides expiry IV by recent RV. A lower ratio ranks first. Expand a ticker to see its other matching expirations.</p>'
     +'<p><b>History.</b> The historical percentage shows how often 21-session RV fell below the selected IV over up to 252 readings. It measures past realized volatility. The combined filter requires IV below recent RV and a historical percentile of 50 or less.</p>'
-    +'<p><b>Scan highlights.</b> The long-term card selects the lowest ratio among expirations at least 365 days out and below recent RV. The bullish card selects the highest bias score of +20 or more with IV/RV at most 0.98.</p>'
+    +'<p><b>Scan highlights.</b> The first card selects the lowest IV/RV ratio among 60&ndash;235 day expirations below recent RV and at least 4 percentage points below nearest IV. The second selects the lowest ratio among expirations at least 365 days out and below recent RV. The third selects the highest bias score of +20 or more with IV/RV at most 0.98.</p>'
     +'<p><b>Coverage.</b> The scan includes later expirations at least 60 days away with at least 50 open contracts across the expiry. Strikes near the stock price can differ. Open Details for quotes and earnings when available. Prices and days remaining reflect the scan time and quotes may be delayed.</p></details>';
   const tableCard = card(
     'Relative Volatility',
@@ -1222,7 +1238,7 @@ function opportunitiesPage() {
     + '<div class="gamma-table-wrap" tabindex="0" role="region" aria-label="Opportunities table" style="max-height:550px;">'
     + '<table class="gamma-table vol-matrix opp-matrix">'
     + '<thead><tr>' + tableHeaders + '</tr></thead>'
-    + '<tbody>' + (rows || '<tr><td colspan="6" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
+    + '<tbody>' + (rows || '<tr><td colspan="7" class="empty" style="text-align:center;padding:24px;">No opportunities matching selected filters.</td></tr>') + '</tbody>'
     + '</table></div>'
     + criteria,
     '',
