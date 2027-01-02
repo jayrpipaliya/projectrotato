@@ -523,7 +523,6 @@ dialog,.tooltip{background:var(--control)}
 .dev-role-bullets{margin:0;padding-left:18px;color:var(--muted);font-size:12px;line-height:1.55}
 .dev-role-bullets li{margin-bottom:5px}
 .dev-role-bullets li:last-child{margin-bottom:0}
-.dev-quote-callout{padding:12px 14px;background:rgba(255,172,84,.05);border-left:3px solid var(--amber);border-radius:0 8px 8px 0;margin-top:14px;font:italic 12px/1.6 var(--mono);color:var(--text)}
 .rail .creator-avatar{width:21px;height:21px;flex:none;margin-inline:-1px}
 .rail .brand{margin-bottom:16px}
 .market-clock{display:grid;gap:4px;margin:0 4px 20px;padding:12px 0;border-block:1px solid var(--edge);color:var(--muted);font:11px var(--mono)}

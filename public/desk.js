@@ -2503,12 +2503,6 @@ function developerPage() {
     + stat('Interface', 'JavaScript')
   );
 
-  const summaryBody = '<p>I work in financial planning and analysis. I have tracked revenue across more than 500 client accounts and analyzed Azure Security performance at Microsoft.</p>'
-    + '<p>I built Half Past Nine to see how broadly the market participates in a rally. Are a few large companies driving the S&amp;P 500 higher? I compare SPY with its equal-weight counterpart, RSP, then check which sectors are leading.</p>'
-    + '<div class="dev-quote-callout">I used AI to help write the code. I chose the questions and defined the comparisons. For example, I kept the same 50-session window and two-standard-deviation bands on both the overview and rotation pages.</div>';
-
-  const summaryCard = card('Executive Profile', 'Why I built Half Past Nine', summaryBody);
-
   const experienceBody = '<div class="dev-roles">'
     + '<article class="dev-role">'
       + '<div class="dev-role-head"><strong>Sodali & Co</strong><span>Oct 2025 – Jan 2026</span></div>'
@@ -2562,7 +2556,7 @@ function developerPage() {
   const educationCard = card('Academic Foundation', 'Education', educationBody);
 
   return head + '<div class="grid in">'
-    + '<div class="stack">' + summaryCard + experienceCard + educationCard + '</div>'
+    + '<div class="stack">' + experienceCard + educationCard + '</div>'
     + '<div class="stack">' + connectCard + deskSpecsCard + '</div>'
   + '</div>';
 }
