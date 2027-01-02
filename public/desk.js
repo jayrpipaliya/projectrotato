@@ -949,11 +949,12 @@ function bindVolatility() {
 const opportunitySortLabels={discount:'Lowest IV relative to recent RV',inversion:'Largest drop vs. nearest IV',percentile:'Lowest percentile vs. past RV',
   liquidity:'Highest expiry open interest',score:'Highest screen score'};
 
-function oppGap(value,reference=''){
-  if(!Number.isFinite(value)) return '<span class="muted">Unavailable</span>';
+function oppGap(iv,baseline,reference=''){
+  if(!Number.isFinite(iv)||!Number.isFinite(baseline)||baseline<=0) return '<span class="muted">Unavailable</span>';
+  const value=(iv-baseline)/baseline*100;
   const dir=value<0?'lower':value>0?'higher':'equal';
   const magnitude=Math.abs(value)<.01?'&lt;0.01':Math.abs(value).toFixed(2);
-  const label=value===0?'Even':magnitude+' '+(Math.abs(value)===1?'pt':'pts')+' '+dir;
+  const label=value===0?'Even':magnitude+'% '+dir;
   return '<span class="opp-gap" data-dir="'+dir+'">'+label+(reference?' '+reference:'')+'</span>';
 }
 function oppHistory(value) {
@@ -1093,11 +1094,11 @@ function opportunitiesPage() {
       +comparison+'<small>'+context+'</small><span class="opp-card-jump">View expiration &darr;</span></button>';
   };
   const highlights=[
-    highlight('Later IV below nearest IV',cal,cal?oppGap(cal.term_spread,'vs. nearest IV'):'',
+    highlight('Later IV below nearest IV',cal,cal?oppGap(cal.atm_iv,cal.front_iv,'vs. nearest IV'):'',
       cal?pct(cal.atm_iv)+' later vs. '+pct(cal.front_iv)+' nearest ('+cal.front_dte+'d)':'60&ndash;235 days, at least 4 points lower and below recent RV'),
-    highlight('Long-term IV below recent RV',leap,leap?oppGap(leap.vrp_clean,'vs. recent RV'):'',
+    highlight('Long-term IV below recent RV',leap,leap?oppGap(leap.atm_iv,leap.clean_hv,'vs. recent RV'):'',
       leap?pct(leap.atm_iv)+' IV vs. '+pct(leap.clean_hv)+' recent RV':'Requires 365+ days and IV below recent RV'),
-    highlight('Bullish bias + lower IV',conf,conf?oppGap(conf.vrp_clean,'vs. recent RV'):'',
+    highlight('Bullish bias + lower IV',conf,conf?oppGap(conf.atm_iv,conf.clean_hv,'vs. recent RV'):'',
       conf?'Bias '+biasPoints(conf.bias_score)+' &middot; '+pct(conf.atm_iv)+' IV vs. '+pct(conf.clean_hv)+' RV':'Bias of +20 or more and IV at least 2% below recent RV')
   ];
   const context=[];
@@ -1192,8 +1193,8 @@ function opportunitiesPage() {
       + '<td style="font-weight:700;color:var(--text);text-align:left;">'+tickerCell+'<small>'+money(o.spot_price)+'</small></td>'
       + '<td>'+expCell+'</td>'
       + '<td><strong>'+pct(o.atm_iv)+'</strong>'+(extra?'<small>'+extra+'</small>':'')+'</td>'
-      + '<td>'+oppGap(o.vrp_clean)+'<small>Recent RV '+pct(o.clean_hv)+'</small></td>'
-      + '<td>'+oppGap(o.term_spread)+'<small>Nearest IV '+pct(o.front_iv)+(Number.isFinite(o.front_dte)?' ('+o.front_dte+'d)':'')+'</small></td>'
+      + '<td>'+oppGap(o.atm_iv,o.clean_hv)+'<small>Recent RV '+pct(o.clean_hv)+'</small></td>'
+      + '<td>'+oppGap(o.atm_iv,o.front_iv)+'<small>Nearest IV '+pct(o.front_iv)+(Number.isFinite(o.front_dte)?' ('+o.front_dte+'d)':'')+'</small></td>'
       + '<td>'+(Number.isFinite(history)?'Above '+history.toFixed(1)+'%<small>of past RV readings</small>':'Unavailable')+'</td>'
       + '<td><button type="button" data-opp-explain="'+rankIndex+'" aria-expanded="false" aria-label="Details for '+safe(o.ticker)+' '+safe(o.expiration)+'">Details</button></td>'
       + '</tr>';
@@ -1223,12 +1224,12 @@ function opportunitiesPage() {
   const tableHeaders = ['Ticker / spot','Expiry (days)','Expiry IV','IV vs. recent RV','IV vs. nearest expiry','IV vs. history','Details']
     .map(label=>'<th scope="col">'+label+'</th>').join('');
   const guide='<div class="opp-guide"><span><b>IV</b> is volatility implied by options near the stock price. <b>Recent RV</b> measures price movement over 30 trading sessions.</span>'
-    +'<span class="opp-legend"><span data-dir="lower">Lower</span><span data-dir="higher">Higher</span> &middot; Gaps in percentage points</span></div>';
+    +'<span class="opp-legend"><span data-dir="lower">Lower</span><span data-dir="higher">Higher</span> &middot; Relative to each benchmark</span></div>';
   const criteria='<details class="opp-help"><summary>How the scan works</summary>'
     +'<p>Each row compares one expiration with the nearest available expiry and with recent realized volatility (RV). Both use annualized percentages. A 2-year option and 30 days of past returns cover very different periods. A lower IV alone does not establish that an option is underpriced.</p>'
-    +'<p><b>Recent movement.</b> The scan limits extreme daily returns before measuring 30-session RV. The default sort divides expiry IV by recent RV. A lower ratio ranks first. Expand a ticker to see its other matching expirations.</p>'
+    +'<p><b>Recent movement.</b> The scan limits extreme daily returns before measuring 30-session RV. For example, 15% IV is 25% lower than 20% RV. The default sort divides expiry IV by recent RV. A lower ratio ranks first. Expand a ticker to see its other matching expirations.</p>'
     +'<p><b>History.</b> The historical percentage shows how often 21-session RV fell below the selected IV over up to 252 readings. It measures past realized volatility. The combined filter requires IV below recent RV and a historical percentile of 50 or less.</p>'
-    +'<p><b>Scan highlights.</b> The first card selects the lowest IV/RV ratio among 60&ndash;235 day expirations below recent RV and at least 4 points below nearest IV. The second selects the lowest ratio among expirations at least 365 days out and below recent RV. The third selects the highest bias score of +20 or more with IV/RV at most 0.98.</p>'
+    +'<p><b>Scan highlights.</b> The first card selects the lowest IV/RV ratio among 60&ndash;235 day expirations below recent RV and at least 4 percentage points below nearest IV. The second selects the lowest ratio among expirations at least 365 days out and below recent RV. The third selects the highest bias score of +20 or more with IV/RV at most 0.98.</p>'
     +'<p><b>Coverage.</b> The scan includes later expirations at least 60 days away with at least 50 open contracts across the expiry. Strikes near the stock price can differ. Open Details for quotes and earnings when available. Prices and days remaining reflect the scan time and quotes may be delayed.</p></details>';
   const tableCard = card(
     'Relative Volatility',
